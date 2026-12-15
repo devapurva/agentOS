@@ -79,17 +79,3 @@ public/
 ```
 
 Directories that are not in use yet contain only `.gitkeep` markers. Feature ownership is grouped under `src/features`, while Next.js route entry points remain under `src/app`; this keeps routing and domain logic separate as the project grows.
-
-## 20-day development roadmap
-
-The detailed implementation plan can evolve as requirements are validated. The intended sequence is:
-
-1. **Day 1 — Foundation (complete):** scaffold, TypeScript, styling, linting, architecture, and documentation.
-2. **Days 2–4 — Product shell:** responsive design system, shared layout primitives, and initial navigation structure.
-3. **Days 5–8 — Agent studio:** agent configuration and lifecycle workflows.
-4. **Days 9–12 — Execution operations:** run initiation, history, status, and monitoring surfaces.
-5. **Days 13–15 — Analytics and settings:** operational insights and workspace configuration.
-6. **Days 16–18 — Integrations and quality:** authentication, persistence, and AI-provider integration as separately planned milestones.
-7. **Days 19–20 — Hardening:** accessibility, responsive QA, tests, production readiness, and deployment preparation.
-
-Only Day 1 foundation work is included in this repository state.
