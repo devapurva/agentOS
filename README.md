@@ -1,34 +1,95 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# AgentOS — AI Agent Operations Studio
 
-## Getting Started
+AgentOS is a SaaS platform planned for creating, configuring, executing, and monitoring AI agents. This repository is the Day 1 foundation: framework, styling/tooling configuration, shared architecture, and project documentation. Product features and external integrations are intentionally not implemented yet.
 
-First, run the development server:
+## Product objectives
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+- Provide a clear workspace for defining and managing AI agents.
+- Support agent execution with visibility into runs and outcomes.
+- Surface operational analytics and configuration in a cohesive studio.
+- Grow through modular features while retaining a responsive, accessible UI foundation.
+
+## Technology stack
+
+- Next.js App Router with React Server Components by default
+- React and TypeScript (strict mode)
+- Tailwind CSS v4
+- shadcn/ui configuration (components are added only when needed)
+- Lucide React icons
+- ESLint
+- npm and Git
+
+No authentication, database, Supabase, or AI provider is connected in this initialization.
+
+## Requirements
+
+- Node.js 20.9 or later (use an active LTS release)
+- npm (bundled with Node.js)
+
+The verified Node.js version is recorded in `.nvmrc` for version managers that support it.
+
+## Installation
+
+```sh
+npm install
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Development commands
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```sh
+npm run dev       # Start the local development server
+npm run lint      # Run ESLint
+npm run typecheck # Check TypeScript types
+npm run build     # Create a production build
+npm start         # Serve the production build (after npm run build)
+```
 
-## Learn More
+Open <http://localhost:3000> after starting the development server. The root route intentionally renders no product UI yet; it is present only as the minimal App Router entry point.
 
-To learn more about Next.js, take a look at the following resources:
+## Architecture
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```text
+src/
+	app/
+		(auth)/           # Reserved for future authentication routes; no auth today
+		(dashboard)/      # Reserved for the future signed-in application shell
+		api/              # Reserved for future server endpoints
+		globals.css       # Tailwind CSS entry point and global design tokens
+		layout.tsx        # Root document, shared styles, and metadata
+		page.tsx          # Intentionally empty initial route
+	components/
+		ui/               # shadcn/ui primitives, added on demand
+		layout/           # Reusable application shell pieces
+		shared/           # Cross-feature components
+	features/
+		dashboard/
+		agents/
+		executions/
+		analytics/
+		settings/         # Feature-specific modules, kept isolated
+	hooks/              # Reusable React hooks
+	lib/
+		constants.ts      # App-wide constants
+		utils.ts          # Shared class-name utility
+	types/              # Shared TypeScript types
+	config/             # Centralized configuration
+public/
+	images/             # Static image assets
+	icons/              # Static icon assets
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Directories that are not in use yet contain only `.gitkeep` markers. Feature ownership is grouped under `src/features`, while Next.js route entry points remain under `src/app`; this keeps routing and domain logic separate as the project grows.
 
-## Deploy on Vercel
+## 20-day development roadmap
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+The detailed implementation plan can evolve as requirements are validated. The intended sequence is:
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. **Day 1 — Foundation (complete):** scaffold, TypeScript, styling, linting, architecture, and documentation.
+2. **Days 2–4 — Product shell:** responsive design system, shared layout primitives, and initial navigation structure.
+3. **Days 5–8 — Agent studio:** agent configuration and lifecycle workflows.
+4. **Days 9–12 — Execution operations:** run initiation, history, status, and monitoring surfaces.
+5. **Days 13–15 — Analytics and settings:** operational insights and workspace configuration.
+6. **Days 16–18 — Integrations and quality:** authentication, persistence, and AI-provider integration as separately planned milestones.
+7. **Days 19–20 — Hardening:** accessibility, responsive QA, tests, production readiness, and deployment preparation.
+
+Only Day 1 foundation work is included in this repository state.
