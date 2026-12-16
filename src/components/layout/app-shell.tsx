@@ -1,6 +1,11 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import {
+    useEffect,
+    useState,
+    useSyncExternalStore,
+    type ReactNode,
+} from "react";
 import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileNavigation } from "@/components/layout/mobile-navigation";
@@ -8,10 +13,33 @@ import { WorkspaceSearch } from "@/components/shared/workspace-search";
 import { AppShellContext } from "@/components/layout/app-shell-context";
 
 type ThemeMode = "system" | "light" | "dark";
+const THEME_STORAGE_KEY = "agentos-theme";
 
 type AppShellProps = {
     children: ReactNode;
 };
+
+function getStoredTheme(): ThemeMode {
+    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return storedTheme === "light" ||
+        storedTheme === "dark" ||
+        storedTheme === "system"
+        ? storedTheme
+        : "system";
+}
+
+function subscribeToTheme(callback: () => void) {
+    window.addEventListener("storage", callback);
+    window.addEventListener("agentos-theme-change", callback);
+    return () => {
+        window.removeEventListener("storage", callback);
+        window.removeEventListener("agentos-theme-change", callback);
+    };
+}
+
+function getServerTheme(): ThemeMode {
+    return "system";
+}
 
 export function AppShell({ children }: AppShellProps) {
     const [activePage, setActivePage] = useState("Overview");
@@ -21,7 +49,11 @@ export function AppShell({ children }: AppShellProps) {
     const [accountOpen, setAccountOpen] = useState<"sidebar" | "header" | null>(
         null,
     );
-    const [themeMode, setThemeMode] = useState<ThemeMode>("system");
+    const themeMode = useSyncExternalStore(
+        subscribeToTheme,
+        getStoredTheme,
+        getServerTheme,
+    );
     const [systemDark, setSystemDark] = useState(false);
     const isDark =
         themeMode === "dark" || (themeMode === "system" && systemDark);
@@ -34,6 +66,11 @@ export function AppShell({ children }: AppShellProps) {
         return () =>
             colorScheme.removeEventListener("change", updateSystemAppearance);
     }, []);
+
+    const setThemeMode = (nextTheme: ThemeMode) => {
+        window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+        window.dispatchEvent(new Event("agentos-theme-change"));
+    };
 
     useEffect(() => {
         const root = document.documentElement;

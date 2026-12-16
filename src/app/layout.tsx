@@ -20,7 +20,29 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <html
             lang="en"
             className={cn("font-sans", geist.variable, geistMono.variable)}
+            suppressHydrationWarning
         >
+            <head>
+                <script
+                    dangerouslySetInnerHTML={{
+                        __html: `
+try {
+  var theme = localStorage.getItem("agentos-theme");
+  var root = document.documentElement;
+  if (theme === "dark" || theme === "light") {
+    root.dataset.theme = theme;
+    root.classList.toggle("dark", theme === "dark");
+    root.style.colorScheme = theme;
+  } else {
+    delete root.dataset.theme;
+    root.classList.remove("dark");
+    root.style.colorScheme = "";
+  }
+} catch (_) {}
+`,
+                    }}
+                />
+            </head>
             <body>{children}</body>
         </html>
     );
