@@ -1,5 +1,6 @@
 "use client";
 
+import { useRef } from "react";
 import { Menu, Search } from "lucide-react";
 import { AccountMenu } from "@/components/shared/account-menu";
 import { NotificationPopover } from "@/components/shared/notification-popover";
@@ -12,8 +13,10 @@ type AppHeaderProps = {
     onToggleSearch: () => void;
     noticeOpen: boolean;
     onToggleNotice: () => void;
+    onCloseNotice: () => void;
     accountOpen: boolean;
     onToggleAccount: () => void;
+    onCloseAccount: () => void;
     onAccountSelect: (page: string) => void;
     isDark: boolean;
     onThemeToggle: () => void;
@@ -27,16 +30,21 @@ export function AppHeader({
     onToggleSearch,
     noticeOpen,
     onToggleNotice,
+    onCloseNotice,
     accountOpen,
     onToggleAccount,
+    onCloseAccount,
     onAccountSelect,
     isDark,
     onThemeToggle,
 }: AppHeaderProps) {
+    const accountContainerRef = useRef<HTMLDivElement>(null);
+
     return (
         <header className="flex h-17 items-center justify-between border-b border-border/70 px-4 sm:px-7 lg:px-10">
             <div className="flex items-center gap-3">
                 <button
+                    type="button"
                     className="rounded-md p-2 text-muted-foreground hover:bg-accent md:hidden"
                     onClick={onOpenMobileNavigation}
                     aria-label="Open navigation"
@@ -54,6 +62,7 @@ export function AppHeader({
             </div>
             <div className="flex items-center gap-2 sm:gap-3">
                 <button
+                    type="button"
                     onClick={onToggleSearch}
                     className="flex h-8 items-center gap-2 rounded-lg border border-border/80 bg-card/50 px-2.5 text-xs text-muted-foreground transition hover:border-border hover:text-foreground"
                     aria-label="Search"
@@ -68,17 +77,21 @@ export function AppHeader({
                 <NotificationPopover
                     open={noticeOpen}
                     onToggle={onToggleNotice}
+                    onClose={onCloseNotice}
                 />
-                <div className="relative">
+                <div ref={accountContainerRef} className="relative">
                     {accountOpen && (
                         <AccountMenu
                             placement="below"
+                            containerRef={accountContainerRef}
+                            onClose={onCloseAccount}
                             onSelect={onAccountSelect}
                             isDark={isDark}
                             onThemeToggle={onThemeToggle}
                         />
                     )}
                     <button
+                        type="button"
                         onClick={onToggleAccount}
                         aria-haspopup="menu"
                         aria-expanded={accountOpen}
