@@ -91,7 +91,7 @@ export function AppSidebar({
                             <span>{item}</span>
                             {item === "Agents" && (
                                 <span className="ml-auto rounded-md border border-border/80 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                                    3
+                                    8
                                 </span>
                             )}
                         </button>

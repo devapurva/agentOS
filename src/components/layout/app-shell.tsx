@@ -4,8 +4,10 @@ import {
     useEffect,
     useState,
     useSyncExternalStore,
+    Suspense,
     type ReactNode,
 } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileNavigation } from "@/components/layout/mobile-navigation";
@@ -55,8 +57,28 @@ function getServerSystemTheme(): boolean {
     return false;
 }
 
+function RoutePageSync({
+    onNavigate,
+}: {
+    onNavigate: (page: string) => void;
+}) {
+    const pathname = usePathname();
+
+    useEffect(() => {
+        if (pathname.startsWith("/agents")) {
+            onNavigate("Agents");
+        } else if (pathname === "/dashboard") {
+            onNavigate("Overview");
+        }
+    }, [onNavigate, pathname]);
+
+    return null;
+}
+
 export function AppShell({ children }: AppShellProps) {
-    const [activePage, setActivePage] = useState("Overview");
+    const [selectedPage, setSelectedPage] = useState("Overview");
+    const router = useRouter();
+    const activePage = selectedPage;
     const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
     const [searchOpen, setSearchOpen] = useState(false);
     const [noticeOpen, setNoticeOpen] = useState(false);
@@ -133,8 +155,20 @@ export function AppShell({ children }: AppShellProps) {
         }
     }, [isDark, themeMode]);
 
+    const navigateToPage = (page: string) => {
+        if (page === "Agents") {
+            setSelectedPage(page);
+            router.push("/agents");
+        } else if (page === "Overview") {
+            setSelectedPage(page);
+            router.push("/dashboard");
+        } else {
+            setSelectedPage(page);
+        }
+    };
+
     const selectAccountItem = (page: string) => {
-        if (page !== "Log out") setActivePage(page);
+        if (page !== "Log out") setSelectedPage(page);
         setAccountOpen(null);
         setNoticeOpen(false);
     };
@@ -142,7 +176,7 @@ export function AppShell({ children }: AppShellProps) {
     const sidebar = (placement: "desktop" | "mobile") => (
         <AppSidebar
             activePage={activePage}
-            onNavigate={setActivePage}
+            onNavigate={navigateToPage}
             onClose={
                 placement === "mobile"
                     ? () => setMobileNavigationOpen(false)
@@ -159,8 +193,11 @@ export function AppShell({ children }: AppShellProps) {
 
     return (
         <AppShellContext.Provider
-            value={{ activePage, navigate: setActivePage }}
+            value={{ activePage, navigate: navigateToPage }}
         >
+            <Suspense fallback={null}>
+                <RoutePageSync onNavigate={setSelectedPage} />
+            </Suspense>
             <div className="h-dvh overflow-hidden bg-background text-foreground">
                 <div className="flex h-full min-h-0">
                     <div className="hidden h-full shrink-0 md:block">
