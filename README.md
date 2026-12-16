@@ -44,7 +44,11 @@ npm run build     # Create a production build
 npm start         # Serve the production build (after npm run build)
 ```
 
-Open <http://localhost:3000> after starting the development server. The root route intentionally renders no product UI yet; it is present only as the minimal App Router entry point.
+Open <http://localhost:3000> after starting the development server. The root route redirects to `/dashboard`.
+
+## Agents management
+
+The Agents workspace is available at `/agents`, with mock-backed detail pages at `/agents/[id]`. Search and status filters run locally against mock data. Agent creation and editing routes are placeholders for Day 2; duplication and deletion are intentionally not implemented.
 
 ## Architecture
 
@@ -52,7 +56,7 @@ Open <http://localhost:3000> after starting the development server. The root rou
 src/
 	app/
 		(auth)/           # Reserved for future authentication routes; no auth today
-		(dashboard)/      # Reserved for the future signed-in application shell
+		(dashboard)/      # Dashboard shell and workspace routes
 		api/              # Reserved for future server endpoints
 		globals.css       # Tailwind CSS entry point and global design tokens
 		layout.tsx        # Root document, shared styles, and metadata
@@ -63,7 +67,7 @@ src/
 		shared/           # Cross-feature components
 	features/
 		dashboard/
-		agents/
+		agents/           # Mock-backed listing, detail, and action placeholder UI
 		executions/
 		analytics/
 		settings/         # Feature-specific modules, kept isolated
