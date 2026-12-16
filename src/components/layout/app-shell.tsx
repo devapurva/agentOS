@@ -41,6 +41,20 @@ function getServerTheme(): ThemeMode {
     return "system";
 }
 
+function subscribeToSystemTheme(callback: () => void) {
+    const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
+    colorScheme.addEventListener("change", callback);
+    return () => colorScheme.removeEventListener("change", callback);
+}
+
+function getSystemTheme(): boolean {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function getServerSystemTheme(): boolean {
+    return false;
+}
+
 export function AppShell({ children }: AppShellProps) {
     const [activePage, setActivePage] = useState("Overview");
     const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
@@ -54,22 +68,57 @@ export function AppShell({ children }: AppShellProps) {
         getStoredTheme,
         getServerTheme,
     );
-    const [systemDark, setSystemDark] = useState(false);
+    const systemDark = useSyncExternalStore(
+        subscribeToSystemTheme,
+        getSystemTheme,
+        getServerSystemTheme,
+    );
     const isDark =
         themeMode === "dark" || (themeMode === "system" && systemDark);
 
     useEffect(() => {
-        const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
-        const updateSystemAppearance = () => setSystemDark(colorScheme.matches);
-        updateSystemAppearance();
-        colorScheme.addEventListener("change", updateSystemAppearance);
+        if (
+            !mobileNavigationOpen &&
+            !searchOpen &&
+            !noticeOpen &&
+            accountOpen === null
+        ) {
+            return;
+        }
+
+        const closeOverlaysOnEscape = (event: KeyboardEvent) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            setMobileNavigationOpen(false);
+            setSearchOpen(false);
+            setNoticeOpen(false);
+            setAccountOpen(null);
+        };
+
+        document.addEventListener("keydown", closeOverlaysOnEscape);
         return () =>
-            colorScheme.removeEventListener("change", updateSystemAppearance);
-    }, []);
+            document.removeEventListener("keydown", closeOverlaysOnEscape);
+    }, [accountOpen, mobileNavigationOpen, noticeOpen, searchOpen]);
 
     const setThemeMode = (nextTheme: ThemeMode) => {
         window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
         window.dispatchEvent(new Event("agentos-theme-change"));
+    };
+
+    const toggleAccount = (placement: "sidebar" | "header") => {
+        setAccountOpen((current) => (current === placement ? null : placement));
+        setNoticeOpen(false);
+        setSearchOpen(false);
+    };
+
+    const toggleNotice = () => {
+        if (noticeOpen) {
+            setNoticeOpen(false);
+            return;
+        }
+        setNoticeOpen(true);
+        setAccountOpen(null);
+        setSearchOpen(false);
     };
 
     useEffect(() => {
@@ -87,6 +136,7 @@ export function AppShell({ children }: AppShellProps) {
     const selectAccountItem = (page: string) => {
         if (page !== "Log out") setActivePage(page);
         setAccountOpen(null);
+        setNoticeOpen(false);
     };
 
     const sidebar = (placement: "desktop" | "mobile") => (
@@ -99,9 +149,8 @@ export function AppShell({ children }: AppShellProps) {
                     : undefined
             }
             accountOpen={accountOpen === "sidebar"}
-            onAccountToggle={() =>
-                setAccountOpen(accountOpen === "sidebar" ? null : "sidebar")
-            }
+            onAccountToggle={() => toggleAccount("sidebar")}
+            onAccountClose={() => setAccountOpen(null)}
             onAccountSelect={selectAccountItem}
             isDark={isDark}
             onThemeToggle={() => setThemeMode(isDark ? "light" : "dark")}
@@ -112,16 +161,18 @@ export function AppShell({ children }: AppShellProps) {
         <AppShellContext.Provider
             value={{ activePage, navigate: setActivePage }}
         >
-            <div className="min-h-screen bg-background text-foreground">
-                <div className="flex min-h-screen">
-                    <div className="hidden md:block">{sidebar("desktop")}</div>
+            <div className="h-dvh overflow-hidden bg-background text-foreground">
+                <div className="flex h-full min-h-0">
+                    <div className="hidden h-full shrink-0 md:block">
+                        {sidebar("desktop")}
+                    </div>
                     <MobileNavigation
                         open={mobileNavigationOpen}
                         onClose={() => setMobileNavigationOpen(false)}
                     >
                         {sidebar("mobile")}
                     </MobileNavigation>
-                    <div className="min-w-0 flex-1">
+                    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
                         <AppHeader
                             activePage={activePage}
                             mobileNavigationOpen={mobileNavigationOpen}
@@ -129,31 +180,29 @@ export function AppShell({ children }: AppShellProps) {
                                 setMobileNavigationOpen(true)
                             }
                             searchOpen={searchOpen}
-                            onToggleSearch={() =>
-                                setSearchOpen((open) => !open)
-                            }
+                            onToggleSearch={() => {
+                                setSearchOpen((open) => !open);
+                                setNoticeOpen(false);
+                                setAccountOpen(null);
+                            }}
                             noticeOpen={noticeOpen}
-                            onToggleNotice={() =>
-                                setNoticeOpen((open) => !open)
-                            }
+                            onToggleNotice={toggleNotice}
                             accountOpen={accountOpen === "header"}
-                            onToggleAccount={() =>
-                                setAccountOpen(
-                                    accountOpen === "header" ? null : "header",
-                                )
-                            }
+                            onToggleAccount={() => toggleAccount("header")}
+                            onCloseAccount={() => setAccountOpen(null)}
                             onAccountSelect={selectAccountItem}
                             isDark={isDark}
                             onThemeToggle={() =>
                                 setThemeMode(isDark ? "light" : "dark")
                             }
+                            onCloseNotice={() => setNoticeOpen(false)}
                         />
                         {searchOpen && (
                             <WorkspaceSearch
                                 onClose={() => setSearchOpen(false)}
                             />
                         )}
-                        <main className="mx-auto max-w-5xl px-5 pb-16 pt-9 sm:px-8 sm:pt-11 lg:px-10">
+                        <main className="mx-auto min-h-0 w-full flex-1 overflow-y-auto overscroll-contain px-5 pb-16 pt-9 sm:px-8 sm:pt-11 lg:px-10">
                             {children}
                         </main>
                     </div>

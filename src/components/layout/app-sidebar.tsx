@@ -13,6 +13,7 @@ import {
     Workflow,
     X,
 } from "lucide-react";
+import { useRef } from "react";
 import { AccountMenu } from "@/components/shared/account-menu";
 
 type NavItem = {
@@ -38,6 +39,7 @@ type AppSidebarProps = {
     onClose?: () => void;
     accountOpen: boolean;
     onAccountToggle: () => void;
+    onAccountClose: () => void;
     onAccountSelect: (page: string) => void;
     isDark: boolean;
     onThemeToggle: () => void;
@@ -57,10 +59,13 @@ export function AppSidebar({
     onClose,
     accountOpen,
     onAccountToggle,
+    onAccountClose,
     onAccountSelect,
     isDark,
     onThemeToggle,
 }: AppSidebarProps) {
+    const accountContainerRef = useRef<HTMLDivElement>(null);
+
     const renderNavGroup = (label: string, items: NavItem[]) => (
         <section className="mb-7" aria-label={label} key={label}>
             <p className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">
@@ -97,7 +102,7 @@ export function AppSidebar({
     );
 
     return (
-        <aside className="flex h-full w-62 shrink-0 flex-col border-r border-border/70 bg-sidebar px-4">
+        <aside className="flex h-full min-h-0 w-62 shrink-0 flex-col overflow-y-auto border-r border-border/70 bg-sidebar px-4">
             <div className="flex h-17 items-center justify-between border-b border-border/60 px-1">
                 <button
                     className="flex items-center gap-2.5"
@@ -140,10 +145,18 @@ export function AppSidebar({
                     <CircleHelp className="size-4" /> Help center
                     <ArrowUpRight className="ml-auto size-3.5" />
                 </button>
-                <div className="relative border-t border-border/60 pt-3">
+                <div
+                    ref={accountContainerRef}
+                    className="relative border-t border-border/60 pt-3"
+                >
                     {accountOpen && (
                         <AccountMenu
-                            onSelect={onAccountSelect}
+                            containerRef={accountContainerRef}
+                            onSelect={(page) => {
+                                onAccountSelect(page);
+                                onClose?.();
+                            }}
+                            onClose={onAccountClose}
                             isDark={isDark}
                             onThemeToggle={onThemeToggle}
                         />
