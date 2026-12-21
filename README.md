@@ -48,7 +48,7 @@ Open <http://localhost:3000> after starting the development server. The root rou
 
 ## Agents management
 
-The Agents workspace is available at `/agents`, with mock-backed detail pages at `/agents/[id]`. Search and status filters run locally against mock data. Agent creation and editing routes are placeholders for Day 2; duplication and deletion are intentionally not implemented.
+The Agents workspace is available at `/agents`, with detail pages at `/agents/[id]`. Search and status filters run locally against mock data. The `/agents/new` creation page adds new agents to in-memory frontend state for the current session only; refreshing clears them. There is no database persistence or provider connection. Editing remains a placeholder, and duplication and deletion are intentionally not implemented.
 
 ## Architecture
 
@@ -67,7 +67,7 @@ src/
 		shared/           # Cross-feature components
 	features/
 		dashboard/
-		agents/           # Mock-backed listing, detail, and action placeholder UI
+		agents/           # Listing, detail, and session-only creation UI
 		executions/
 		analytics/
 		settings/         # Feature-specific modules, kept isolated

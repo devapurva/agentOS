@@ -11,7 +11,8 @@ import {
     Clock3,
     Workflow,
 } from "lucide-react";
-import { agents, type Agent } from "@/features/agents/agents-data";
+import { type Agent } from "@/features/agents/agents-data";
+import { useAgents } from "@/features/agents/agents-context";
 import { AgentStatusBadge } from "@/features/agents/components/agent-status-badge";
 
 type AgentDetailsPageProps = {
@@ -22,14 +23,32 @@ type DetailTab = "Overview" | "Executions" | "Settings";
 
 export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
     const [activeTab, setActiveTab] = useState<DetailTab>("Overview");
+    const { agents } = useAgents();
     const agent = agents.find((candidate) => candidate.id === agentId);
 
-    if (!agent) return null;
+    if (!agent) {
+        return (
+            <div className="rounded-xl border border-border/80 bg-card p-5">
+                <h1 className="text-lg font-semibold">Agent not available</h1>
+                <p className="mt-2 text-sm text-muted-foreground">
+                    This agent is not in the current session. Session-only
+                    agents are cleared when the workspace is refreshed.
+                </p>
+                <Link
+                    href="/agents"
+                    className="mt-4 inline-flex text-xs font-medium text-primary hover:underline"
+                >
+                    Back to Agents
+                </Link>
+            </div>
+        );
+    }
 
     const Icon = agent.icon;
+    const editHref = `/agents/${agent.id}/edit`;
 
     return (
-        <div className="flex min-w-0 flex-col gap-7 sm:gap-8">
+        <div className="flex min-w-0 flex-col gap-7 pb-28 sm:gap-8 sm:pb-0">
             <nav
                 aria-label="Breadcrumb"
                 className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
@@ -72,8 +91,8 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                     </div>
                 </div>
                 <Link
-                    href={`/agents/${agent.id}/edit`}
-                    className="inline-flex h-9 w-fit shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium transition hover:bg-accent sm:mt-1"
+                    href={editHref}
+                    className="hidden h-9 w-fit shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium transition hover:bg-accent sm:inline-flex sm:mt-1"
                 >
                     Edit agent
                     <ArrowUpRight className="size-3.5" aria-hidden="true" />
@@ -146,6 +165,20 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                     )}
                 </div>
             </section>
+            <div
+                className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 px-4 pt-3 backdrop-blur sm:hidden"
+                style={{
+                    paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom))",
+                }}
+            >
+                <Link
+                    href={editHref}
+                    className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 text-sm font-medium transition hover:bg-accent"
+                >
+                    Edit agent
+                    <ArrowUpRight className="size-4" aria-hidden="true" />
+                </Link>
+            </div>
         </div>
     );
 }
@@ -202,6 +235,12 @@ function Overview({ agent }: { agent: Agent }) {
                     <ConfigRow label="Model" value={agent.model} />
                     <ConfigRow label="Provider" value={agent.provider} />
                     <ConfigRow label="Status" value={agent.status} />
+                    {agent.configuration && (
+                        <ConfigRow
+                            label="Category"
+                            value={agent.configuration.category}
+                        />
+                    )}
                     <ConfigRow
                         label="Tasks completed"
                         value={agent.tasks.toLocaleString()}

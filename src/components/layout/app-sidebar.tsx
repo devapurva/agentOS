@@ -35,6 +35,7 @@ const manageNav: NavItem[] = [
 
 type AppSidebarProps = {
     activePage: string;
+    agentCount: number;
     onNavigate: (page: string) => void;
     onClose?: () => void;
     accountOpen: boolean;
@@ -55,6 +56,7 @@ function BrandMark() {
 
 export function AppSidebar({
     activePage,
+    agentCount,
     onNavigate,
     onClose,
     accountOpen,
@@ -91,7 +93,7 @@ export function AppSidebar({
                             <span>{item}</span>
                             {item === "Agents" && (
                                 <span className="ml-auto rounded-md border border-border/80 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                                    8
+                                    {agentCount}
                                 </span>
                             )}
                         </button>
