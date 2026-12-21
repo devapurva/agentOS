@@ -20,6 +20,26 @@ export type AgentExecution = {
     result: "Succeeded" | "Failed";
 };
 
+export type AgentCategory =
+    | "Research"
+    | "Writing"
+    | "Support"
+    | "Development"
+    | "Analysis";
+
+export type AgentResponseStyle = "Concise" | "Balanced" | "Detailed";
+
+export type AgentConfiguration = {
+    category: AgentCategory;
+    systemInstructions: string;
+    temperature: number;
+    maxOutputTokens: number;
+    responseStyle: AgentResponseStyle;
+    structuredResponses: boolean;
+    webResearch: boolean;
+    conversationContext: boolean;
+};
+
 export type Agent = {
     id: string;
     name: string;
@@ -33,6 +53,7 @@ export type Agent = {
     successRate: string;
     updated: string;
     history: AgentExecution[];
+    configuration?: AgentConfiguration;
 };
 
 export const agents: Agent[] = [

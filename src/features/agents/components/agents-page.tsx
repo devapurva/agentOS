@@ -4,10 +4,10 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Filter, Plus, X } from "lucide-react";
 import {
-    agents,
     type Agent,
     type AgentStatusFilter,
 } from "@/features/agents/agents-data";
+import { useAgents } from "@/features/agents/agents-context";
 import { AgentCard } from "@/features/agents/components/agent-card";
 import {
     type AgentAction,
@@ -17,6 +17,7 @@ import { AgentFilters } from "@/features/agents/components/agent-filters";
 
 export function AgentsPage() {
     const router = useRouter();
+    const { agents, creationNotice, clearCreationNotice } = useAgents();
     const [query, setQuery] = useState("");
     const [status, setStatus] = useState<AgentStatusFilter>("All");
     const [notice, setNotice] = useState("");
@@ -33,7 +34,7 @@ export function AgentsPage() {
                     .includes(normalizedQuery);
             return matchesStatus && matchesQuery;
         });
-    }, [query, status]);
+    }, [agents, query, status]);
 
     const clearFilters = () => {
         setQuery("");
@@ -74,16 +75,19 @@ export function AgentsPage() {
                 />
             </section>
 
-            {notice && (
+            {(notice || creationNotice) && (
                 <div
                     role="status"
                     className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground"
                 >
-                    <span>{notice}</span>
+                    <span>{creationNotice || notice}</span>
                     <button
                         type="button"
                         aria-label="Dismiss message"
-                        onClick={() => setNotice("")}
+                        onClick={() => {
+                            setNotice("");
+                            clearCreationNotice();
+                        }}
                         className="rounded-md p-1 hover:bg-accent"
                     >
                         <X className="size-3.5" aria-hidden="true" />

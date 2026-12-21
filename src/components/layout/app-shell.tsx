@@ -13,6 +13,7 @@ import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileNavigation } from "@/components/layout/mobile-navigation";
 import { WorkspaceSearch } from "@/components/shared/workspace-search";
 import { AppShellContext } from "@/components/layout/app-shell-context";
+import { useAgents } from "@/features/agents/agents-context";
 
 type ThemeMode = "system" | "light" | "dark";
 const THEME_STORAGE_KEY = "agentos-theme";
@@ -77,6 +78,7 @@ function RoutePageSync({
 
 export function AppShell({ children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
+    const { agents } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
     const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
@@ -176,6 +178,7 @@ export function AppShell({ children }: AppShellProps) {
     const sidebar = (placement: "desktop" | "mobile") => (
         <AppSidebar
             activePage={activePage}
+            agentCount={agents.length}
             onNavigate={navigateToPage}
             onClose={
                 placement === "mobile"
