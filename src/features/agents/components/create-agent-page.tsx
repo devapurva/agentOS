@@ -1,24 +1,20 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
+import { createElement, useMemo, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
     ArrowLeft,
-    Bot,
     Check,
     ChevronDown,
-    Code2,
-    FileText,
-    Headphones,
     Lightbulb,
-    Search,
-    Sparkles,
 } from "lucide-react";
 import {
     type Agent,
     type AgentCategory,
+    type AgentIconId,
     type AgentResponseStyle,
 } from "@/features/agents/agents-data";
+import { getAgentIcon } from "@/features/agents/agent-icons";
 import { useAgents } from "@/features/agents/agents-context";
 
 const categories: AgentCategory[] = [
@@ -36,13 +32,18 @@ const modelOptions = {
 } as const;
 
 const avatarOptions = [
-    { label: "Bot", Icon: Bot },
-    { label: "Research", Icon: Search },
-    { label: "Writing", Icon: FileText },
-    { label: "Support", Icon: Headphones },
-    { label: "Development", Icon: Code2 },
-    { label: "Creative", Icon: Sparkles },
-] as const;
+    { label: "Bot", iconId: "bot" },
+    { label: "Research", iconId: "search" },
+    { label: "Writing", iconId: "file-text" },
+    { label: "Support", iconId: "headphones" },
+    { label: "Development", iconId: "code" },
+    { label: "Creative", iconId: "sparkles" },
+    { label: "Team", iconId: "users" },
+    { label: "Email", iconId: "mail" },
+] as const satisfies readonly {
+    label: string;
+    iconId: AgentIconId;
+}[];
 
 const instructionStarters = [
     {
@@ -74,6 +75,10 @@ type CapabilityKey =
     | "structuredResponses"
     | "webResearch"
     | "conversationContext";
+
+type AgentFormPageProps =
+    | { mode: "create"; agent?: never }
+    | { mode: "edit"; agent: Agent };
 
 function isAgentCategory(value: string): value is AgentCategory {
     return categories.some((category) => category === value);
@@ -110,35 +115,69 @@ function SectionHeading({
 }
 
 export function CreateAgentPage() {
+    return <AgentFormPage mode="create" />;
+}
+
+export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
     const router = useRouter();
-    const { agents, addAgent } = useAgents();
-    const [name, setName] = useState("");
-    const [description, setDescription] = useState("");
-    const [category, setCategory] = useState<AgentCategory>("Research");
-    const [avatar, setAvatar] =
-        useState<(typeof avatarOptions)[number]["label"]>("Bot");
-    const [instructions, setInstructions] = useState("");
-    const [provider, setProvider] = useState<Provider>("Anthropic");
-    const [model, setModel] = useState<string>(
-        modelOptions.Anthropic[0],
+    const {
+        agents,
+        addAgent,
+        updateAgent,
+        isHydrationReady,
+    } = useAgents();
+    const initialProvider =
+        agent && isProvider(agent.provider) ? agent.provider : "Anthropic";
+    const initialIcon =
+        agent &&
+        avatarOptions.find((option) => option.iconId === agent.iconId);
+    const [name, setName] = useState(agent?.name ?? "");
+    const [description, setDescription] = useState(agent?.description ?? "");
+    const [category, setCategory] = useState<AgentCategory>(
+        agent?.configuration?.category ?? "Research",
     );
-    const [temperature, setTemperature] = useState(0.4);
-    const [tokens, setTokens] = useState("2048");
+    const [avatar, setAvatar] =
+        useState<(typeof avatarOptions)[number]["label"]>(
+            initialIcon?.label ?? "Bot",
+        );
+    const [instructions, setInstructions] = useState(
+        agent?.configuration?.systemInstructions ?? "",
+    );
+    const [provider, setProvider] = useState<Provider>(initialProvider);
+    const [model, setModel] = useState<string>(
+        agent &&
+            agent.provider === initialProvider &&
+            modelOptions[initialProvider].some(
+                (option) => option === agent.model,
+            )
+            ? agent.model
+            : modelOptions[initialProvider][0],
+    );
+    const [temperature, setTemperature] = useState(
+        agent?.configuration?.temperature ?? 0.4,
+    );
+    const [tokens, setTokens] = useState(
+        String(agent?.configuration?.maxOutputTokens ?? 2048),
+    );
     const [responseStyle, setResponseStyle] =
-        useState<AgentResponseStyle>("Balanced");
+        useState<AgentResponseStyle>(
+            agent?.configuration?.responseStyle ?? "Balanced",
+        );
     const [capabilities, setCapabilities] = useState<
         Record<CapabilityKey, boolean>
     >({
-        structuredResponses: false,
-        webResearch: true,
-        conversationContext: true,
+        structuredResponses:
+            agent?.configuration?.structuredResponses ?? false,
+        webResearch: agent?.configuration?.webResearch ?? true,
+        conversationContext:
+            agent?.configuration?.conversationContext ?? true,
     });
     const [attemptedSave, setAttemptedSave] = useState(false);
+    const [saveError, setSaveError] = useState("");
 
     const selectedAvatar =
         avatarOptions.find((option) => option.label === avatar) ??
         avatarOptions[0];
-    const AvatarIcon = selectedAvatar.Icon;
     const enabledCapabilities = useMemo(
         () =>
             [
@@ -167,12 +206,63 @@ export function CreateAgentPage() {
         setCapabilities((current) => ({ ...current, [key]: value }));
     };
 
-    const handleCancel = () => router.push("/agents");
+    const formId = "agent-form";
+    const saveLabel = mode === "create" ? "Save Agent" : "Save Changes";
+    const returnHref =
+        mode === "edit" ? `/agents/${agent.id}` : "/agents";
+    const handleCancel = () => router.push(returnHref);
 
     const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
         setAttemptedSave(true);
+        setSaveError("");
         if (!name.trim() || !instructions.trim() || !validTokens) return;
+        if (!isHydrationReady) {
+            setSaveError("Agent data is still loading. Please try again.");
+            return;
+        }
+
+        const now = new Date().toISOString();
+        const configuration = {
+            category,
+            systemInstructions: instructions.trim(),
+            temperature,
+            maxOutputTokens: Number(tokens),
+            responseStyle,
+            ...capabilities,
+        };
+
+        if (mode === "edit") {
+            const previousTimestamp = agent.updatedAt
+                ? Date.parse(agent.updatedAt)
+                : 0;
+            const currentTimestamp = new Date();
+            const updatedAt =
+                currentTimestamp.getTime() <= previousTimestamp
+                    ? new Date(previousTimestamp + 1).toISOString()
+                    : currentTimestamp.toISOString();
+            const updatedAgent: Agent = {
+                ...agent,
+                name: name.trim(),
+                description: description.trim(),
+                iconId: selectedAvatar.iconId,
+                provider,
+                model,
+                createdAt: agent.createdAt ?? now,
+                updatedAt,
+                updated: "Updated just now",
+                configuration,
+            };
+            const result = updateAgent(updatedAgent);
+            if (result.status === "not-found") {
+                setSaveError(
+                    "This agent is no longer available. Return to Agents and try again.",
+                );
+                return;
+            }
+            router.push(`/agents/${result.agent.id}`);
+            return;
+        }
 
         const baseId =
             name
@@ -191,7 +281,7 @@ export function CreateAgentPage() {
             id,
             name: name.trim(),
             description: description.trim(),
-            icon: selectedAvatar.Icon,
+            iconId: selectedAvatar.iconId,
             status: "Inactive",
             provider,
             model,
@@ -199,19 +289,14 @@ export function CreateAgentPage() {
             lastActive: "Never",
             successRate: "—",
             updated: "Created just now",
+            createdAt: now,
+            updatedAt: now,
             history: [],
-            configuration: {
-                category,
-                systemInstructions: instructions.trim(),
-                temperature,
-                maxOutputTokens: Number(tokens),
-                responseStyle,
-                ...capabilities,
-            },
+            configuration,
         };
 
-        addAgent(newAgent);
-        router.push("/agents");
+        const result = addAgent(newAgent);
+        router.push(`/agents/${result.agent.id}`);
     };
 
     const toggleOptions: {
@@ -242,27 +327,33 @@ export function CreateAgentPage() {
                 <div className="min-w-0">
                     <button
                         type="button"
-                        onClick={() => router.push("/agents")}
+                        onClick={handleCancel}
                         className="mb-4 inline-flex min-h-9 items-center gap-2 rounded-lg px-2 text-xs font-medium text-muted-foreground transition hover:bg-accent hover:text-foreground"
                     >
                         <ArrowLeft className="size-4" aria-hidden="true" />
-                        Agents
+                        {mode === "create" ? "Agents" : "Agent details"}
                     </button>
                     <h1 className="text-balance text-[28px] font-semibold tracking-[-0.045em] sm:text-[32px]">
-                        Create Agent
+                        {mode === "create" ? "Create Agent" : "Edit Agent"}
                     </h1>
                     <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                        Configure your agent&apos;s identity, instructions, and
-                        behavior.
+                        {mode === "create"
+                            ? "Configure your agent's identity, instructions, and behavior."
+                            : "Update your agent's identity, instructions, and behavior."}
                     </p>
                 </div>
                 <div className="hidden items-center justify-end sm:flex">
-                    <FormActions onCancel={handleCancel} />
+                    <FormActions
+                        formId={formId}
+                        saveLabel={saveLabel}
+                        disabled={!isHydrationReady}
+                        onCancel={handleCancel}
+                    />
                 </div>
             </div>
 
             <form
-                id="create-agent-form"
+                id={formId}
                 onSubmit={handleSubmit}
                 noValidate
                 className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px]"
@@ -354,29 +445,35 @@ export function CreateAgentPage() {
                                         aria-label="Select agent icon"
                                     >
                                         {avatarOptions.map(
-                                            ({ label, Icon }) => (
-                                                <button
-                                                    type="button"
-                                                    key={label}
-                                                    onClick={() =>
-                                                        setAvatar(label)
-                                                    }
-                                                    aria-label={`${label} icon`}
-                                                    aria-pressed={
-                                                        avatar === label
-                                                    }
-                                                    className={`flex size-10 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                                                        avatar === label
-                                                            ? "border-primary bg-primary/10 text-primary"
-                                                            : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
-                                                    }`}
-                                                >
-                                                    <Icon
-                                                        className="size-4"
-                                                        aria-hidden="true"
-                                                    />
-                                                </button>
-                                            ),
+                                            ({ label, iconId }) => {
+                                                return (
+                                                    <button
+                                                        type="button"
+                                                        key={label}
+                                                        onClick={() =>
+                                                            setAvatar(label)
+                                                        }
+                                                        aria-label={`${label} icon`}
+                                                        aria-pressed={
+                                                            avatar === label
+                                                        }
+                                                        className={`flex size-10 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                                                            avatar === label
+                                                                ? "border-primary bg-primary/10 text-primary"
+                                                                : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                                                        }`}
+                                                    >
+                                                        {createElement(
+                                                            getAgentIcon(iconId),
+                                                            {
+                                                                className:
+                                                                    "size-4",
+                                                                "aria-hidden": true,
+                                                            },
+                                                        )}
+                                                    </button>
+                                                );
+                                            },
                                         )}
                                     </div>
                                 </div>
@@ -743,13 +840,14 @@ export function CreateAgentPage() {
                         </div>
                     </section>
 
-                    {attemptedSave &&
-                        (!name.trim() || !instructions.trim() || !validTokens) && (
-                            <p role="alert" className="text-xs text-destructive">
-                                Complete the required fields and check the token
-                                limit before saving.
-                            </p>
-                        )}
+                    {saveError ||
+                    (attemptedSave &&
+                        (!name.trim() || !instructions.trim() || !validTokens)) ? (
+                        <p role="alert" className="text-xs text-destructive">
+                            {saveError ||
+                                "Complete the required fields and check the token limit before saving."}
+                        </p>
+                    ) : null}
                 </div>
 
                 <aside
@@ -768,10 +866,13 @@ export function CreateAgentPage() {
                         <div className="flex min-w-0 flex-col gap-4 p-4">
                             <div className="flex min-w-0 items-center gap-3">
                                 <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
-                                    <AvatarIcon
-                                        className="size-5"
-                                        aria-hidden="true"
-                                    />
+                                    {createElement(
+                                        getAgentIcon(selectedAvatar.iconId),
+                                        {
+                                            className: "size-5",
+                                            "aria-hidden": true,
+                                        },
+                                    )}
                                 </span>
                                 <div className="min-w-0">
                                     <p className="truncate text-sm font-semibold">
@@ -842,12 +943,11 @@ export function CreateAgentPage() {
                     </section>
                     <div className="rounded-xl border border-border/80 bg-muted/30 p-4">
                         <p className="text-xs font-medium">
-                            Temporary configuration
+                            Local configuration
                         </p>
                         <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                            Preview settings only. Saving adds this agent to
-                            the current session; it does not persist data or
-                            connect to a model.
+                            Agent settings are saved in this browser. Model
+                            execution is not connected.
                         </p>
                     </div>
                 </aside>
@@ -858,7 +958,13 @@ export function CreateAgentPage() {
                     paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom))",
                 }}
             >
-                <FormActions mobile onCancel={handleCancel} />
+                <FormActions
+                    mobile
+                    formId={formId}
+                    saveLabel={saveLabel}
+                    disabled={!isHydrationReady}
+                    onCancel={handleCancel}
+                />
             </div>
         </div>
     );
@@ -867,9 +973,15 @@ export function CreateAgentPage() {
 function FormActions({
     onCancel,
     mobile = false,
+    formId,
+    saveLabel,
+    disabled,
 }: {
     onCancel: () => void;
     mobile?: boolean;
+    formId: string;
+    saveLabel: string;
+    disabled: boolean;
 }) {
     return (
         <div
@@ -888,13 +1000,14 @@ function FormActions({
             </button>
             <button
                 type="submit"
-                form="create-agent-form"
+                form={formId}
+                disabled={disabled}
                 className={`inline-flex items-center justify-center gap-2 rounded-lg bg-primary text-xs font-medium text-primary-foreground transition hover:brightness-110 ${
                     mobile ? "h-12 flex-[1.4] px-4" : "h-10 px-4"
-                }`}
+                } disabled:cursor-not-allowed disabled:opacity-50`}
             >
                 <Check className="size-4" aria-hidden="true" />
-                Save Agent
+                {saveLabel}
             </button>
         </div>
     );

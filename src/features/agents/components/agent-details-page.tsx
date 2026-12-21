@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
+import { createElement } from "react";
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import {
     ArrowLeft,
     ArrowUpRight,
@@ -10,9 +12,16 @@ import {
     ChevronRight,
     Clock3,
     Workflow,
+    X,
 } from "lucide-react";
 import { type Agent } from "@/features/agents/agents-data";
+import { getAgentIcon } from "@/features/agents/agent-icons";
 import { useAgents } from "@/features/agents/agents-context";
+import {
+    AgentActionsMenu,
+    type AgentAction,
+} from "@/features/agents/components/agent-actions-menu";
+import { DeleteAgentDialog } from "@/features/agents/components/delete-agent-dialog";
 import { AgentStatusBadge } from "@/features/agents/components/agent-status-badge";
 
 type AgentDetailsPageProps = {
@@ -22,17 +31,44 @@ type AgentDetailsPageProps = {
 type DetailTab = "Overview" | "Executions" | "Settings";
 
 export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
+    const router = useRouter();
     const [activeTab, setActiveTab] = useState<DetailTab>("Overview");
-    const { agents } = useAgents();
+    const [agentToDelete, setAgentToDelete] = useState<Agent | null>(null);
+    const [isDeleting, setIsDeleting] = useState(false);
+    const [notice, setNotice] = useState("");
+    const {
+        agents,
+        isHydrationReady,
+        agentNotice,
+        clearAgentNotice,
+        deleteAgent,
+        duplicateAgent,
+        toggleAgentStatus,
+    } = useAgents();
     const agent = agents.find((candidate) => candidate.id === agentId);
+
+    if (!isHydrationReady) {
+        return (
+            <p className="text-sm text-muted-foreground">
+                Loading agent details...
+            </p>
+        );
+    }
+
+    if (!agent && isDeleting) {
+        return (
+            <p className="text-sm text-muted-foreground" role="status">
+                Returning to Agents...
+            </p>
+        );
+    }
 
     if (!agent) {
         return (
             <div className="rounded-xl border border-border/80 bg-card p-5">
                 <h1 className="text-lg font-semibold">Agent not available</h1>
                 <p className="mt-2 text-sm text-muted-foreground">
-                    This agent is not in the current session. Session-only
-                    agents are cleared when the workspace is refreshed.
+                    This agent is not in the saved agent list for this browser.
                 </p>
                 <Link
                     href="/agents"
@@ -44,11 +80,65 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
         );
     }
 
-    const Icon = agent.icon;
+    const handleAction = (action: AgentAction) => {
+        if (action === "view") return;
+        if (action === "edit") {
+            router.push(`/agents/${agent.id}/edit`);
+        } else if (action === "duplicate") {
+            const result = duplicateAgent(agent.id);
+            if (result.status === "not-found") {
+                setNotice("This agent is no longer available to duplicate.");
+                return;
+            }
+            router.push(`/agents/${result.agent.id}`);
+        } else if (action === "toggle-status") {
+            const result = toggleAgentStatus(agent.id);
+            if (result.status === "not-found") {
+                setNotice("This agent is no longer available to update.");
+            } else {
+                setNotice("");
+            }
+        } else {
+            setAgentToDelete(agent);
+        }
+    };
+
+    const confirmDelete = () => {
+        if (!agentToDelete) return;
+        setIsDeleting(true);
+        const result = deleteAgent(agentToDelete.id);
+        setAgentToDelete(null);
+        if (result.status === "not-found") {
+            setIsDeleting(false);
+            setNotice("This agent is no longer available to delete.");
+            return;
+        }
+        router.replace("/agents");
+    };
+
     const editHref = `/agents/${agent.id}/edit`;
 
     return (
         <div className="flex min-w-0 flex-col gap-7 pb-28 sm:gap-8 sm:pb-0">
+            {(agentNotice || notice) && (
+                <div
+                    role="status"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground"
+                >
+                    <span>{agentNotice || notice}</span>
+                    <button
+                        type="button"
+                        aria-label="Dismiss message"
+                        onClick={() => {
+                            setNotice("");
+                            clearAgentNotice();
+                        }}
+                        className="rounded-md p-1 hover:bg-accent"
+                    >
+                        <X className="size-3.5" aria-hidden="true" />
+                    </button>
+                </div>
+            )}
             <nav
                 aria-label="Breadcrumb"
                 className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
@@ -67,11 +157,11 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
             <section className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
                 <div className="flex min-w-0 items-start gap-4">
                     <span className="flex size-12 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-card text-primary">
-                        <Icon
-                            className="size-5"
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                        />
+                        {createElement(getAgentIcon(agent.iconId), {
+                            className: "size-5",
+                            strokeWidth: 1.8,
+                            "aria-hidden": true,
+                        })}
                     </span>
                     <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2.5">
@@ -90,13 +180,23 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                         </p>
                     </div>
                 </div>
-                <Link
-                    href={editHref}
-                    className="hidden h-9 w-fit shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium transition hover:bg-accent sm:inline-flex sm:mt-1"
-                >
-                    Edit agent
-                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                </Link>
+                <div className="flex shrink-0 items-center gap-2 self-end sm:self-auto">
+                    <AgentActionsMenu
+                        agentName={agent.name}
+                        status={agent.status}
+                        onAction={handleAction}
+                    />
+                    <Link
+                        href={editHref}
+                        className="hidden h-9 w-fit shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium transition hover:bg-accent sm:mt-1 sm:inline-flex"
+                    >
+                        Edit agent
+                        <ArrowUpRight
+                            className="size-3.5"
+                            aria-hidden="true"
+                        />
+                    </Link>
+                </div>
             </section>
 
             <section
@@ -179,6 +279,13 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                     <ArrowUpRight className="size-4" aria-hidden="true" />
                 </Link>
             </div>
+            {agentToDelete && (
+                <DeleteAgentDialog
+                    agentName={agentToDelete.name}
+                    onCancel={() => setAgentToDelete(null)}
+                    onConfirm={confirmDelete}
+                />
+            )}
         </div>
     );
 }
@@ -253,7 +360,8 @@ function Overview({ agent }: { agent: Agent }) {
                     />
                 </dl>
                 <p className="mt-4 rounded-lg bg-muted/60 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Configuration details are illustrative mock data.
+                    Agent configuration is saved in this browser. Execution
+                    metrics are sample data.
                 </p>
             </section>
             <section className="min-w-0 rounded-xl border border-border/80 bg-card p-4 sm:p-5">

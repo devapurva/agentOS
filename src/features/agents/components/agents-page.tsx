@@ -9,18 +9,26 @@ import {
 } from "@/features/agents/agents-data";
 import { useAgents } from "@/features/agents/agents-context";
 import { AgentCard } from "@/features/agents/components/agent-card";
-import {
-    type AgentAction,
-} from "@/features/agents/components/agent-actions-menu";
+import { type AgentAction } from "@/features/agents/components/agent-actions-menu";
 import { AgentEmptyState } from "@/features/agents/components/agent-empty-state";
 import { AgentFilters } from "@/features/agents/components/agent-filters";
+import { DeleteAgentDialog } from "@/features/agents/components/delete-agent-dialog";
 
 export function AgentsPage() {
     const router = useRouter();
-    const { agents, creationNotice, clearCreationNotice } = useAgents();
+    const {
+        agents,
+        isHydrationReady,
+        agentNotice,
+        clearAgentNotice,
+        deleteAgent,
+        duplicateAgent,
+        toggleAgentStatus,
+    } = useAgents();
     const [query, setQuery] = useState("");
     const [status, setStatus] = useState<AgentStatusFilter>("All");
     const [notice, setNotice] = useState("");
+    const [agentToDelete, setAgentToDelete] = useState<Agent | null>(null);
 
     const filteredAgents = useMemo(() => {
         const normalizedQuery = query.trim().toLowerCase();
@@ -47,14 +55,34 @@ export function AgentsPage() {
         } else if (action === "edit") {
             router.push(`/agents/${agent.id}/edit`);
         } else if (action === "duplicate") {
-            setNotice(
-                "Agent duplication is not available yet. Agent data is mock only.",
-            );
+            const result = duplicateAgent(agent.id);
+            if (result.status === "not-found") {
+                setNotice("This agent is no longer available to duplicate.");
+                return;
+            }
+            setNotice("");
+            router.push(`/agents/${result.agent.id}`);
+        } else if (action === "toggle-status") {
+            const result = toggleAgentStatus(agent.id);
+            if (result.status === "not-found") {
+                setNotice("This agent is no longer available to update.");
+            } else {
+                setNotice("");
+            }
         } else {
-            setNotice(
-                "Agent deletion is not available yet. Agent data is mock only.",
-            );
+            setAgentToDelete(agent);
         }
+    };
+
+    const confirmDelete = () => {
+        if (!agentToDelete) return;
+        const result = deleteAgent(agentToDelete.id);
+        setAgentToDelete(null);
+        setNotice(
+            result.status === "not-found"
+                ? "This agent is no longer available to delete."
+                : "",
+        );
     };
 
     return (
@@ -75,18 +103,18 @@ export function AgentsPage() {
                 />
             </section>
 
-            {(notice || creationNotice) && (
+            {(notice || agentNotice) && (
                 <div
                     role="status"
                     className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground"
                 >
-                    <span>{creationNotice || notice}</span>
+                    <span>{agentNotice || notice}</span>
                     <button
                         type="button"
                         aria-label="Dismiss message"
                         onClick={() => {
                             setNotice("");
-                            clearCreationNotice();
+                            clearAgentNotice();
                         }}
                         className="rounded-md p-1 hover:bg-accent"
                     >
@@ -137,13 +165,25 @@ export function AgentsPage() {
                                 key={agent.id}
                                 agent={agent}
                                 onAction={handleAction}
+                                actionsDisabled={!isHydrationReady}
                             />
                         ))}
                     </div>
                 ) : (
-                    <AgentEmptyState onClear={clearFilters} />
+                    <AgentEmptyState
+                        isEmpty={agents.length === 0}
+                        onClear={clearFilters}
+                        onCreate={() => router.push("/agents/new")}
+                    />
                 )}
             </section>
+            {agentToDelete && (
+                <DeleteAgentDialog
+                    agentName={agentToDelete.name}
+                    onCancel={() => setAgentToDelete(null)}
+                    onConfirm={confirmDelete}
+                />
+            )}
         </div>
     );
 }

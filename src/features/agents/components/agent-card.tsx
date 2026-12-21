@@ -1,6 +1,8 @@
+import { createElement } from "react";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import type { Agent } from "@/features/agents/agents-data";
+import { getAgentIcon } from "@/features/agents/agent-icons";
 import {
     AgentActionsMenu,
     type AgentAction,
@@ -10,20 +12,23 @@ import { AgentStatusBadge } from "@/features/agents/components/agent-status-badg
 type AgentCardProps = {
     agent: Agent;
     onAction: (action: AgentAction, agent: Agent) => void;
+    actionsDisabled?: boolean;
 };
 
-export function AgentCard({ agent, onAction }: AgentCardProps) {
-    const Icon = agent.icon;
-
+export function AgentCard({
+    agent,
+    onAction,
+    actionsDisabled = false,
+}: AgentCardProps) {
     return (
         <article className="flex min-h-[222px] min-w-0 flex-col rounded-xl border border-border/80 bg-card p-4 transition-colors hover:border-primary/35 sm:p-5">
             <div className="flex items-start gap-3">
                 <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-border/70 bg-background text-primary">
-                    <Icon
-                        className="size-[18px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                    />
+                    {createElement(getAgentIcon(agent.iconId), {
+                        className: "size-[18px]",
+                        strokeWidth: 1.8,
+                        "aria-hidden": true,
+                    })}
                 </span>
                 <div className="min-w-0 flex-1 pt-0.5">
                     <Link
@@ -38,6 +43,8 @@ export function AgentCard({ agent, onAction }: AgentCardProps) {
                 </div>
                 <AgentActionsMenu
                     agentName={agent.name}
+                    status={agent.status}
+                    disabled={actionsDisabled}
                     onAction={(action) => onAction(action, agent)}
                 />
             </div>
