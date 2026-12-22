@@ -56,8 +56,13 @@ export function AgentCard({
             <div className="mt-auto pt-4">
                 <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
                     <AgentStatusBadge status={agent.status} />
-                    <span className="text-[10px] text-muted-foreground">
-                        {agent.tasks.toLocaleString()} tasks
+                    <span
+                        className="text-[10px] text-muted-foreground"
+                        title="Execution metrics are not connected"
+                    >
+                        {agent.tasks > 0
+                            ? `${agent.tasks.toLocaleString()} tasks`
+                            : "— tasks"}
                     </span>
                 </div>
                 <div className="mt-3 flex items-center justify-between gap-2">

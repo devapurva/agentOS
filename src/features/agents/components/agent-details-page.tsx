@@ -30,6 +30,10 @@ type AgentDetailsPageProps = {
 
 type DetailTab = "Overview" | "Executions" | "Settings";
 
+function getErrorMessage(error: unknown) {
+    return error instanceof Error ? error.message : "An unexpected error occurred.";
+}
+
 export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
     const router = useRouter();
     const [activeTab, setActiveTab] = useState<DetailTab>("Overview");
@@ -38,7 +42,11 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
     const [notice, setNotice] = useState("");
     const {
         agents,
+        loadStatus,
+        loadError,
+        retryLoad,
         isHydrationReady,
+        pendingAgentIds,
         agentNotice,
         clearAgentNotice,
         deleteAgent,
@@ -47,11 +55,32 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
     } = useAgents();
     const agent = agents.find((candidate) => candidate.id === agentId);
 
-    if (!isHydrationReady) {
+    if (loadStatus === "loading") {
         return (
             <p className="text-sm text-muted-foreground">
                 Loading agent details...
             </p>
+        );
+    }
+
+    if (loadStatus === "error") {
+        return (
+            <div
+                role="alert"
+                className="rounded-xl border border-destructive/30 bg-card p-5"
+            >
+                <h1 className="text-lg font-semibold">
+                    Agent details could not be loaded.
+                </h1>
+                <p className="mt-2 text-sm text-muted-foreground">{loadError}</p>
+                <button
+                    type="button"
+                    onClick={retryLoad}
+                    className="mt-4 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium transition hover:bg-accent"
+                >
+                    Try again
+                </button>
+            </div>
         );
     }
 
@@ -68,7 +97,7 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
             <div className="rounded-xl border border-border/80 bg-card p-5">
                 <h1 className="text-lg font-semibold">Agent not available</h1>
                 <p className="mt-2 text-sm text-muted-foreground">
-                    This agent is not in the saved agent list for this browser.
+                    This agent is not available in your Supabase workspace.
                 </p>
                 <Link
                     href="/agents"
@@ -80,40 +109,44 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
         );
     }
 
-    const handleAction = (action: AgentAction) => {
+    const handleAction = async (action: AgentAction) => {
         if (action === "view") return;
         if (action === "edit") {
             router.push(`/agents/${agent.id}/edit`);
         } else if (action === "duplicate") {
-            const result = duplicateAgent(agent.id);
-            if (result.status === "not-found") {
-                setNotice("This agent is no longer available to duplicate.");
-                return;
+            try {
+                const duplicate = await duplicateAgent(agent.id);
+                router.push(`/agents/${duplicate.id}`);
+            } catch (error) {
+                setNotice(
+                    `Could not duplicate agent: ${getErrorMessage(error)}`,
+                );
             }
-            router.push(`/agents/${result.agent.id}`);
         } else if (action === "toggle-status") {
-            const result = toggleAgentStatus(agent.id);
-            if (result.status === "not-found") {
-                setNotice("This agent is no longer available to update.");
-            } else {
+            try {
+                await toggleAgentStatus(agent.id);
                 setNotice("");
+            } catch (error) {
+                setNotice(
+                    `Could not update agent status: ${getErrorMessage(error)}`,
+                );
             }
         } else {
             setAgentToDelete(agent);
         }
     };
 
-    const confirmDelete = () => {
-        if (!agentToDelete) return;
+    const confirmDelete = async () => {
+        if (!agentToDelete || isDeleting) return;
         setIsDeleting(true);
-        const result = deleteAgent(agentToDelete.id);
-        setAgentToDelete(null);
-        if (result.status === "not-found") {
+        try {
+            await deleteAgent(agentToDelete.id);
+            setAgentToDelete(null);
+            router.replace("/agents");
+        } catch (error) {
             setIsDeleting(false);
-            setNotice("This agent is no longer available to delete.");
-            return;
+            setNotice(`Could not delete agent: ${getErrorMessage(error)}`);
         }
-        router.replace("/agents");
     };
 
     const editHref = `/agents/${agent.id}/edit`;
@@ -184,6 +217,10 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                     <AgentActionsMenu
                         agentName={agent.name}
                         status={agent.status}
+                        disabled={
+                            !isHydrationReady ||
+                            pendingAgentIds.has(agent.id)
+                        }
                         onAction={handleAction}
                     />
                     <Link
@@ -205,15 +242,15 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
             >
                 <Metric
                     label="Tasks executed"
-                    value={agent.tasks.toLocaleString()}
+                    value={agent.tasks > 0 ? agent.tasks.toLocaleString() : "—"}
                     icon={Workflow}
-                    note="All time"
+                    note="Execution metrics are not connected"
                 />
                 <Metric
                     label="Success rate"
                     value={agent.successRate}
                     icon={Check}
-                    note="Successful executions"
+                    note="Execution metrics are not connected"
                 />
                 <Metric
                     label="Last active"
@@ -282,6 +319,9 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
             {agentToDelete && (
                 <DeleteAgentDialog
                     agentName={agentToDelete.name}
+                    isPending={
+                        isDeleting || pendingAgentIds.has(agentToDelete.id)
+                    }
                     onCancel={() => setAgentToDelete(null)}
                     onConfirm={confirmDelete}
                 />
@@ -350,7 +390,7 @@ function Overview({ agent }: { agent: Agent }) {
                     )}
                     <ConfigRow
                         label="Tasks completed"
-                        value={agent.tasks.toLocaleString()}
+                        value={agent.tasks > 0 ? agent.tasks.toLocaleString() : "—"}
                     />
                     <ConfigRow
                         label="Last modified"
@@ -360,8 +400,8 @@ function Overview({ agent }: { agent: Agent }) {
                     />
                 </dl>
                 <p className="mt-4 rounded-lg bg-muted/60 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Agent configuration is saved in this browser. Execution
-                    metrics are sample data.
+                    Agent configuration is saved to Supabase. Execution
+                    metrics are not connected yet.
                 </p>
             </section>
             <section className="min-w-0 rounded-xl border border-border/80 bg-card p-4 sm:p-5">
@@ -455,8 +495,8 @@ function Executions({ agent }: { agent: Agent }) {
                 />
                 <p className="mt-2 text-xs font-medium">
                     {agent.history.length
-                        ? `${agent.history.length} sample executions`
-                        : "No execution history"}
+                        ? `${agent.history.length} executions`
+                        : "Execution history is not connected"}
                 </p>
                 <p className="mt-1 text-[11px] text-muted-foreground">
                     Execution monitoring is not connected.
@@ -471,8 +511,8 @@ function Settings({ agent }: { agent: Agent }) {
         <section className="min-w-0 rounded-xl border border-border/80 bg-card p-5">
             <h2 className="text-sm font-semibold">Settings</h2>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                Agent configuration controls are a Day 5 placeholder and are
-                not connected to a backend.
+                Agent configuration is saved to Supabase. Execution controls
+                are not connected yet.
             </p>
             <dl className="mt-5 divide-y divide-border/70">
                 <ConfigRow label="Agent name" value={agent.name} />

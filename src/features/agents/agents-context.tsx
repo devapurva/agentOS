@@ -2,323 +2,335 @@
 
 import {
     createContext,
+    useCallback,
     useEffect,
     useContext,
     useRef,
     useState,
     type ReactNode,
 } from "react";
-import { agents as mockAgents, type Agent } from "@/features/agents/agents-data";
 import {
-    loadAgentsFromStorage,
-    saveAgentsToStorage,
-} from "@/features/agents/agents-storage";
+    createAgent as createAgentRecord,
+    deleteAgent as deleteAgentRecord,
+    duplicateAgent as duplicateAgentRecord,
+    fetchAgents,
+    updateAgent as updateAgentRecord,
+    updateAgentStatus,
+} from "@/features/agents/agents-repository";
+import type { Agent, AgentInput } from "@/features/agents/agents-data";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+
+export type AgentLoadStatus = "loading" | "loaded" | "error" | "signed-out";
 
 type AgentsContextValue = {
     agents: Agent[];
+    loadStatus: AgentLoadStatus;
+    loadError: string;
     isHydrationReady: boolean;
+    isCreating: boolean;
+    pendingAgentIds: ReadonlySet<string>;
     agentNotice: string;
-    addAgent: (agent: Agent) => AgentMutationResult;
-    updateAgent: (agent: Agent) => AgentMutationResult | { status: "not-found" };
-    deleteAgent: (id: string) => AgentMutationResult | { status: "not-found" };
-    duplicateAgent: (id: string) => AgentMutationResult | { status: "not-found" };
-    toggleAgentStatus: (id: string) => AgentMutationResult | { status: "not-found" };
+    addAgent: (agent: AgentInput) => Promise<Agent>;
+    updateAgent: (agent: Agent) => Promise<Agent>;
+    deleteAgent: (id: string) => Promise<Agent>;
+    duplicateAgent: (id: string) => Promise<Agent>;
+    toggleAgentStatus: (id: string) => Promise<Agent>;
+    retryLoad: () => void;
     clearAgentNotice: () => void;
 };
 
-export type AgentMutationResult =
-    | { status: "saved"; agent: Agent }
-    | { status: "session-only"; agent: Agent };
+type AgentOperation = (userId: string) => Promise<Agent>;
+type ApplyMutation = (agents: Agent[], result: Agent) => Agent[];
 
+const CREATE_OPERATION_KEY = "__create__";
 const AgentsContext = createContext<AgentsContextValue | null>(null);
 
-function makeUniqueAgent(agents: Agent[], agent: Agent): Agent {
-    const baseId = agent.id || "agent";
-    let id = baseId;
-    let suffix = 2;
-    while (agents.some((existingAgent) => existingAgent.id === id)) {
-        id = `${baseId}-${suffix}`;
-        suffix += 1;
-    }
-    return { ...agent, id };
+function getErrorMessage(error: unknown) {
+    return error instanceof Error ? error.message : "An unexpected error occurred.";
 }
 
 export function AgentsProvider({ children }: { children: ReactNode }) {
-    const [agents, setAgents] = useState<Agent[]>(mockAgents);
-    const agentsRef = useRef(mockAgents);
-    const [isHydrationReady, setIsHydrationReady] = useState(false);
-    const hydrationReadyRef = useRef(false);
-    const storageWritableRef = useRef(false);
-    const pendingAddsRef = useRef<Agent[]>([]);
+    const [agents, setAgents] = useState<Agent[]>([]);
+    const agentsRef = useRef<Agent[]>([]);
+    const [loadStatus, setLoadStatus] =
+        useState<AgentLoadStatus>("loading");
+    const loadStatusRef = useRef<AgentLoadStatus>("loading");
+    const [loadError, setLoadError] = useState("");
     const [agentNotice, setAgentNotice] = useState("");
+    const [pendingAgentIds, setPendingAgentIds] = useState<Set<string>>(
+        new Set(),
+    );
+    const pendingOperationsRef = useRef(new Map<string, symbol>());
+    const activeUserIdRef = useRef<string | null>(null);
+    const authVersionRef = useRef(0);
+    const loadRequestVersionRef = useRef(0);
+    const mutationVersionRef = useRef(0);
 
-    useEffect(() => {
-        const result = loadAgentsFromStorage();
-        storageWritableRef.current =
-            result.status === "missing" || result.status === "loaded";
-
-        let restoredAgents =
-            result.status === "loaded" ? result.agents : mockAgents;
-        const pendingAdds = pendingAddsRef.current;
-        pendingAddsRef.current = [];
-        for (const agent of pendingAdds) {
-            restoredAgents = [
-                makeUniqueAgent(restoredAgents, agent),
-                ...restoredAgents,
-            ];
-        }
-
-        agentsRef.current = restoredAgents;
-        // Storage is only available after hydration, so restore provider state here.
-        // eslint-disable-next-line react-hooks/set-state-in-effect
-        setAgents(restoredAgents);
-        hydrationReadyRef.current = true;
-        setIsHydrationReady(true);
-
-        if (result.status === "malformed") {
-            setAgentNotice(
-                "Saved agent data is malformed. It was left untouched; the mock agent list is shown instead.",
-            );
-        } else if (result.status === "invalid") {
-            setAgentNotice(
-                "Saved agent data has an unsupported format. It was left untouched; the mock agent list is shown instead.",
-            );
-        } else if (result.status === "unavailable") {
-            setAgentNotice(
-                "Browser storage is unavailable. Agents are available for this session only.",
-            );
-        } else if (result.status === "read-failed") {
-            setAgentNotice(
-                "Saved agents could not be read. Stored data was left untouched; agents are available for this session only.",
-            );
-        }
-
-        if (pendingAdds.length > 0) {
-            if (!storageWritableRef.current) {
-                setAgentNotice(
-                    "The new agent was added for this session only; existing stored data was left untouched.",
-                );
-            } else {
-                const saveResult = saveAgentsToStorage(restoredAgents);
-                setAgentNotice(
-                    saveResult.status === "saved"
-                        ? "The new agent was saved to this browser."
-                        : "The new agent was added for this session only because browser storage could not save it.",
-                );
-            }
-        }
+    const setCollection = useCallback((nextAgents: Agent[]) => {
+        agentsRef.current = nextAgents;
+        setAgents(nextAgents);
     }, []);
 
-    const addAgent = (agent: Agent): AgentMutationResult => {
-        if (!hydrationReadyRef.current) {
-            pendingAddsRef.current.push(agent);
-            return { status: "session-only", agent } as const;
+    const loadAgentsForUser = useCallback(async (expectedUserId?: string) => {
+        const requestVersion = ++loadRequestVersionRef.current;
+        const authVersion = authVersionRef.current;
+        const mutationVersion = mutationVersionRef.current;
+        loadStatusRef.current = "loading";
+        setLoadStatus("loading");
+        setLoadError("");
+
+        try {
+            const result = await fetchAgents(expectedUserId);
+            if (
+                requestVersion !== loadRequestVersionRef.current ||
+                authVersion !== authVersionRef.current
+            ) {
+                return;
+            }
+
+            activeUserIdRef.current = result.userId;
+            if (mutationVersion === mutationVersionRef.current) {
+                setCollection(result.agents);
+            }
+            loadStatusRef.current = "loaded";
+            setLoadStatus("loaded");
+        } catch (error) {
+            if (
+                requestVersion !== loadRequestVersionRef.current ||
+                authVersion !== authVersionRef.current
+            ) {
+                return;
+            }
+            if (mutationVersion !== mutationVersionRef.current) {
+                loadStatusRef.current = "loaded";
+                setLoadStatus("loaded");
+                return;
+            }
+            const message = getErrorMessage(error);
+            loadStatusRef.current = "error";
+            setLoadStatus("error");
+            setLoadError(message);
         }
+    }, [setCollection]);
 
-        const addedAgent = makeUniqueAgent(agentsRef.current, agent);
-        const nextAgents = [addedAgent, ...agentsRef.current];
-        agentsRef.current = nextAgents;
-        setAgents(nextAgents);
+    const retryLoad = useCallback(() => {
+        void loadAgentsForUser(activeUserIdRef.current ?? undefined);
+    }, [loadAgentsForUser]);
 
-        if (!storageWritableRef.current) {
-            setAgentNotice(
-                `${addedAgent.name} was added for this session only; existing stored data was left untouched.`,
-            );
-            return { status: "session-only", agent: addedAgent };
-        }
+    useEffect(() => {
+        const supabase = createSupabaseBrowserClient();
+        let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+        const {
+            data: { subscription },
+        } = supabase.auth.onAuthStateChange((event, session) => {
+            const nextUserId = session?.user.id ?? null;
+            const userChanged = nextUserId !== activeUserIdRef.current;
 
-        const result = saveAgentsToStorage(nextAgents);
-        setAgentNotice(
-            result.status === "saved"
-                ? `${addedAgent.name} was saved to this browser.`
-                : `${addedAgent.name} was added for this session only because browser storage could not save it.`,
-        );
-        const mutationResult: AgentMutationResult = {
-            status: result.status === "saved" ? "saved" : "session-only",
-            agent: addedAgent,
+            if (event === "SIGNED_OUT" || userChanged) {
+                authVersionRef.current += 1;
+                loadRequestVersionRef.current += 1;
+                activeUserIdRef.current = nextUserId;
+                pendingOperationsRef.current.clear();
+                setPendingAgentIds(new Set());
+                setCollection([]);
+                setAgentNotice("");
+                setLoadError("");
+                loadStatusRef.current = nextUserId ? "loading" : "signed-out";
+                setLoadStatus(loadStatusRef.current);
+            }
+
+            if (!nextUserId) {
+                if (event === "INITIAL_SESSION") {
+                    loadStatusRef.current = "signed-out";
+                    setLoadStatus("signed-out");
+                }
+                return;
+            }
+            if (!userChanged && event !== "SIGNED_IN") return;
+            if (
+                !userChanged &&
+                loadStatusRef.current !== "error"
+            ) {
+                return;
+            }
+
+            if (reloadTimer) clearTimeout(reloadTimer);
+            reloadTimer = setTimeout(() => {
+                if (activeUserIdRef.current === nextUserId) {
+                    void loadAgentsForUser(nextUserId);
+                }
+            }, 0);
+        });
+
+        return () => {
+            authVersionRef.current += 1;
+            loadRequestVersionRef.current += 1;
+            if (reloadTimer) clearTimeout(reloadTimer);
+            subscription.unsubscribe();
         };
-        return mutationResult;
-    };
+    }, [loadAgentsForUser, setCollection]);
 
-    const updateAgent = (agent: Agent) => {
-        const existingAgent = agentsRef.current.find(
-            (candidate) => candidate.id === agent.id,
-        );
-        if (!existingAgent) return { status: "not-found" as const };
+    const performMutation = useCallback(
+        async (
+            operationKey: string,
+            operationName: string,
+            successMessage: (agent: Agent) => string,
+            operation: AgentOperation,
+            applyMutation: ApplyMutation,
+        ) => {
+            const userId = activeUserIdRef.current;
+            if (loadStatusRef.current !== "loaded" || !userId) {
+                throw new Error("Agent data is not ready. Please try again.");
+            }
+            if (pendingOperationsRef.current.has(operationKey)) {
+                throw new Error("This agent operation is already in progress.");
+            }
 
-        const updatedAgent: Agent = {
-            ...agent,
-            id: existingAgent.id,
-            createdAt: existingAgent.createdAt ?? agent.createdAt,
-            status: existingAgent.status,
-            tasks: existingAgent.tasks,
-            lastActive: existingAgent.lastActive,
-            successRate: existingAgent.successRate,
-            history: existingAgent.history,
-        };
-        const nextAgents = agentsRef.current.map((candidate) =>
-            candidate.id === existingAgent.id ? updatedAgent : candidate,
-        );
-        agentsRef.current = nextAgents;
-        setAgents(nextAgents);
+            const operationToken = Symbol(operationName);
+            const authVersion = authVersionRef.current;
+            pendingOperationsRef.current.set(operationKey, operationToken);
+            setPendingAgentIds(new Set(pendingOperationsRef.current.keys()));
 
-        const persisted =
-            storageWritableRef.current &&
-            saveAgentsToStorage(nextAgents).status === "saved";
-        setAgentNotice(
-            persisted
-                ? `${updatedAgent.name} changes were saved to this browser.`
-                : storageWritableRef.current
-                  ? `${updatedAgent.name} changes are available for this session only because browser storage could not save them.`
-                  : `${updatedAgent.name} changes are available for this session only; existing stored data was left untouched.`,
-        );
-        const mutationResult: AgentMutationResult = {
-            status: persisted ? "saved" : "session-only",
-            agent: updatedAgent,
-        };
-        return mutationResult;
-    };
+            try {
+                const savedAgent = await operation(userId);
+                if (
+                    authVersion !== authVersionRef.current ||
+                    userId !== activeUserIdRef.current
+                ) {
+                    throw new Error(
+                        "Your session changed before the operation completed. Please reload the workspace.",
+                    );
+                }
 
-    const deleteAgent = (id: string) => {
-        const deletedAgent = agentsRef.current.find(
-            (candidate) => candidate.id === id,
-        );
-        if (!deletedAgent) return { status: "not-found" as const };
+                mutationVersionRef.current += 1;
+                setCollection(applyMutation(agentsRef.current, savedAgent));
+                loadStatusRef.current = "loaded";
+                setLoadStatus("loaded");
+                setLoadError("");
+                setAgentNotice(successMessage(savedAgent));
+                return savedAgent;
+            } catch (error) {
+                if (
+                    authVersion === authVersionRef.current &&
+                    userId === activeUserIdRef.current
+                ) {
+                    setAgentNotice(`${operationName} failed: ${getErrorMessage(error)}`);
+                }
+                throw error;
+            } finally {
+                if (pendingOperationsRef.current.get(operationKey) === operationToken) {
+                    pendingOperationsRef.current.delete(operationKey);
+                    setPendingAgentIds(new Set(pendingOperationsRef.current.keys()));
+                }
+            }
+        },
+        [setCollection],
+    );
 
-        const nextAgents = agentsRef.current.filter(
-            (candidate) => candidate.id !== id,
-        );
-        agentsRef.current = nextAgents;
-        setAgents(nextAgents);
+    const addAgent = useCallback(
+        (agent: AgentInput) =>
+            performMutation(
+                CREATE_OPERATION_KEY,
+                "Create agent",
+                (savedAgent) =>
+                    `${savedAgent.name} was saved to your AgentOS workspace.`,
+                (userId) => createAgentRecord(agent, userId),
+                (currentAgents, savedAgent) => [savedAgent, ...currentAgents],
+            ),
+        [performMutation],
+    );
 
-        const persisted =
-            storageWritableRef.current &&
-            saveAgentsToStorage(nextAgents).status === "saved";
-        setAgentNotice(
-            persisted
-                ? `${deletedAgent.name} was deleted and saved to this browser.`
-                : storageWritableRef.current
-                  ? `${deletedAgent.name} was deleted for this session only because browser storage could not save the change.`
-                  : `${deletedAgent.name} was deleted for this session only; existing stored data was left untouched.`,
-        );
-        return {
-            status: persisted ? ("saved" as const) : ("session-only" as const),
-            agent: deletedAgent,
-        };
-    };
+    const updateAgent = useCallback(
+        (agent: Agent) =>
+            performMutation(
+                agent.id,
+                "Save changes",
+                (savedAgent) =>
+                    `${savedAgent.name} changes were saved to your AgentOS workspace.`,
+                (userId) => updateAgentRecord(agent, userId),
+                (currentAgents, savedAgent) =>
+                    currentAgents.map((currentAgent) =>
+                        currentAgent.id === savedAgent.id
+                            ? savedAgent
+                            : currentAgent,
+                    ),
+            ),
+        [performMutation],
+    );
 
-    const duplicateAgent = (id: string) => {
-        const source = agentsRef.current.find(
-            (candidate) => candidate.id === id,
-        );
-        if (!source) return { status: "not-found" as const };
+    const deleteAgent = useCallback(
+        (id: string) =>
+            performMutation(
+                id,
+                "Delete agent",
+                (deletedAgent) =>
+                    `${deletedAgent.name} was deleted from your AgentOS workspace.`,
+                (userId) => deleteAgentRecord(id, userId),
+                (currentAgents, deletedAgent) =>
+                    currentAgents.filter(
+                        (currentAgent) => currentAgent.id !== deletedAgent.id,
+                    ),
+            ),
+        [performMutation],
+    );
 
-        const currentAgents = agentsRef.current;
-        const baseName = `Copy of ${source.name}`;
-        let name = baseName;
-        let nameSuffix = 2;
-        while (
-            currentAgents.some(
-                (candidate) =>
-                    candidate.name.toLocaleLowerCase() ===
-                    name.toLocaleLowerCase(),
-            )
-        ) {
-            name = `${baseName} (${nameSuffix})`;
-            nameSuffix += 1;
-        }
+    const duplicateAgent = useCallback(
+        (id: string) =>
+            performMutation(
+                id,
+                "Duplicate agent",
+                (duplicate) =>
+                    `${duplicate.name} was saved to your AgentOS workspace.`,
+                (userId) => duplicateAgentRecord(id, userId),
+                (currentAgents, duplicate) => [duplicate, ...currentAgents],
+            ),
+        [performMutation],
+    );
 
-        const baseId = `${source.id}-copy-${Date.now().toString(36)}`;
-        let idSuffix = 2;
-        let duplicateId = baseId;
-        while (currentAgents.some((candidate) => candidate.id === duplicateId)) {
-            duplicateId = `${baseId}-${idSuffix}`;
-            idSuffix += 1;
-        }
-
-        const timestamp = new Date().toISOString();
-        const duplicate: Agent = {
-            ...source,
-            id: duplicateId,
-            name,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-            status: "Inactive",
-            tasks: 0,
-            lastActive: "Never",
-            successRate: "—",
-            updated: "Created just now",
-            history: [],
-            configuration: source.configuration
-                ? { ...source.configuration }
-                : undefined,
-        };
-        const nextAgents = [duplicate, ...currentAgents];
-        agentsRef.current = nextAgents;
-        setAgents(nextAgents);
-
-        const persisted =
-            storageWritableRef.current &&
-            saveAgentsToStorage(nextAgents).status === "saved";
-        setAgentNotice(
-            persisted
-                ? `${name} was duplicated and saved to this browser.`
-                : storageWritableRef.current
-                  ? `${name} was duplicated for this session only because browser storage could not save the change.`
-                  : `${name} was duplicated for this session only; existing stored data was left untouched.`,
-        );
-        return {
-            status: persisted ? ("saved" as const) : ("session-only" as const),
-            agent: duplicate,
-        };
-    };
-
-    const toggleAgentStatus = (id: string) => {
-        const existingAgent = agentsRef.current.find(
-            (candidate) => candidate.id === id,
-        );
-        if (!existingAgent) return { status: "not-found" as const };
-
-        const timestamp = new Date().toISOString();
-        const updatedAgent: Agent = {
-            ...existingAgent,
-            status: existingAgent.status === "Active" ? "Inactive" : "Active",
-            updatedAt: timestamp,
-            updated: "Updated just now",
-        };
-        const nextAgents = agentsRef.current.map((candidate) =>
-            candidate.id === id ? updatedAgent : candidate,
-        );
-        agentsRef.current = nextAgents;
-        setAgents(nextAgents);
-
-        const persisted =
-            storageWritableRef.current &&
-            saveAgentsToStorage(nextAgents).status === "saved";
-        setAgentNotice(
-            persisted
-                ? `${updatedAgent.name} status was saved to this browser.`
-                : storageWritableRef.current
-                  ? `${updatedAgent.name} status is available for this session only because browser storage could not save it.`
-                  : `${updatedAgent.name} status is available for this session only; existing stored data was left untouched.`,
-        );
-        return {
-            status: persisted ? ("saved" as const) : ("session-only" as const),
-            agent: updatedAgent,
-        };
-    };
+    const toggleAgentStatus = useCallback(
+        (id: string) =>
+            performMutation(
+                id,
+                "Update agent status",
+                (savedAgent) =>
+                    `${savedAgent.name} status was saved to your AgentOS workspace.`,
+                (userId) => {
+                    const agent = agentsRef.current.find(
+                        (currentAgent) => currentAgent.id === id,
+                    );
+                    if (!agent) {
+                        throw new Error("This agent is no longer available.");
+                    }
+                    const nextStatus =
+                        agent.status === "Active" ? "Inactive" : "Active";
+                    return updateAgentStatus(id, nextStatus, userId);
+                },
+                (currentAgents, savedAgent) =>
+                    currentAgents.map((currentAgent) =>
+                        currentAgent.id === savedAgent.id
+                            ? savedAgent
+                            : currentAgent,
+                    ),
+            ),
+        [performMutation],
+    );
 
     return (
         <AgentsContext.Provider
             value={{
                 agents,
-                isHydrationReady,
+                loadStatus,
+                loadError,
+                isHydrationReady: loadStatus === "loaded",
+                isCreating: pendingAgentIds.has(CREATE_OPERATION_KEY),
+                pendingAgentIds,
                 agentNotice,
                 addAgent,
                 updateAgent,
                 deleteAgent,
                 duplicateAgent,
                 toggleAgentStatus,
+                retryLoad,
                 clearAgentNotice: () => setAgentNotice(""),
             }}
         >

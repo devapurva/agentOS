@@ -5,12 +5,14 @@ import { Trash2 } from "lucide-react";
 
 type DeleteAgentDialogProps = {
     agentName: string;
+    isPending?: boolean;
     onCancel: () => void;
     onConfirm: () => void;
 };
 
 export function DeleteAgentDialog({
     agentName,
+    isPending = false,
     onCancel,
     onConfirm,
 }: DeleteAgentDialogProps) {
@@ -88,6 +90,7 @@ export function DeleteAgentDialog({
                         ref={cancelRef}
                         type="button"
                         onClick={onCancel}
+                        disabled={isPending}
                         className="inline-flex h-10 items-center justify-center rounded-lg border border-border bg-background px-4 text-sm font-medium transition hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                         Cancel
@@ -96,10 +99,11 @@ export function DeleteAgentDialog({
                         ref={deleteRef}
                         type="button"
                         onClick={onConfirm}
-                        className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-destructive px-4 text-sm font-medium text-white transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                        disabled={isPending}
+                        className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-destructive px-4 text-sm font-medium text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive focus-visible:ring-offset-2 focus-visible:ring-offset-card"
                     >
                         <Trash2 className="size-4" aria-hidden="true" />
-                        Delete agent
+                        {isPending ? "Deleting..." : "Delete agent"}
                     </button>
                 </div>
             </div>

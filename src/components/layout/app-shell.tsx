@@ -88,7 +88,7 @@ function RoutePageSync({
 
 export function AppShell({ identity, children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
-    const { agents } = useAgents();
+    const { agents, isHydrationReady } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
     const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
@@ -240,7 +240,7 @@ export function AppShell({ identity, children }: AppShellProps) {
     const sidebar = (placement: "desktop" | "mobile") => (
         <AppSidebar
             activePage={activePage}
-            agentCount={agents.length}
+            agentCount={isHydrationReady ? agents.length : null}
             identity={identity}
             onNavigate={navigateToPage}
             onClose={

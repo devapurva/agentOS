@@ -36,7 +36,7 @@ const manageNav: NavItem[] = [
 
 type AppSidebarProps = {
     activePage: string;
-    agentCount: number;
+    agentCount: number | null;
     identity: AccountIdentity;
     onNavigate: (page: string) => void;
     onClose?: () => void;
@@ -107,7 +107,7 @@ export function AppSidebar({
                                 strokeWidth={1.8}
                             />
                             <span>{item}</span>
-                            {item === "Agents" && (
+                            {item === "Agents" && agentCount !== null && (
                                 <span className="ml-auto rounded-md border border-border/80 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                                     {agentCount}
                                 </span>
