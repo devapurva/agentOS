@@ -10,7 +10,7 @@ import { RecentExecutions } from "@/features/dashboard/components/recent-executi
 import { dashboardMetrics } from "@/features/dashboard/dashboard-data";
 
 export function DashboardOverview() {
-    const { navigate } = useAppShell();
+    const { displayName, navigate } = useAppShell();
     const navigateTo = (page: string) => navigate(page);
 
     return (
@@ -21,7 +21,7 @@ export function DashboardOverview() {
                         YOUR WORKSPACE AT A GLANCE
                     </p>
                     <h1 className="text-balance text-[28px] font-semibold tracking-[-0.045em] sm:text-[32px]">
-                        Welcome back, Jordan
+                        Welcome back, {displayName}
                     </h1>
                     <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
                         Here&apos;s what&apos;s happening with your AI agents.

@@ -35,8 +35,9 @@ try {
     root.style.colorScheme = theme;
   } else {
     delete root.dataset.theme;
-    root.classList.remove("dark");
-    root.style.colorScheme = "";
+    var systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    root.classList.toggle("dark", systemDark);
+    root.style.colorScheme = systemDark ? "dark" : "light";
   }
 } catch (_) {}
 `,

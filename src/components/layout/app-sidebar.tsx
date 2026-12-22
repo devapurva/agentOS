@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useRef } from "react";
 import { AccountMenu } from "@/components/shared/account-menu";
+import type { AccountIdentity } from "@/types/auth";
 
 type NavItem = {
     label: string;
@@ -35,7 +36,8 @@ const manageNav: NavItem[] = [
 
 type AppSidebarProps = {
     activePage: string;
-    agentCount: number;
+    agentCount: number | null;
+    identity: AccountIdentity;
     onNavigate: (page: string) => void;
     onClose?: () => void;
     accountOpen: boolean;
@@ -44,6 +46,9 @@ type AppSidebarProps = {
     onAccountSelect: (page: string) => void;
     isDark: boolean;
     onThemeToggle: () => void;
+    isLoggingOut: boolean;
+    logoutError: string;
+    onLogout: () => Promise<void>;
 };
 
 function BrandMark() {
@@ -57,6 +62,7 @@ function BrandMark() {
 export function AppSidebar({
     activePage,
     agentCount,
+    identity,
     onNavigate,
     onClose,
     accountOpen,
@@ -65,8 +71,18 @@ export function AppSidebar({
     onAccountSelect,
     isDark,
     onThemeToggle,
+    isLoggingOut,
+    logoutError,
+    onLogout,
 }: AppSidebarProps) {
     const accountContainerRef = useRef<HTMLDivElement>(null);
+    const accountInitials = identity.displayName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((part) => part[0])
+        .join("")
+        .toUpperCase();
 
     const renderNavGroup = (label: string, items: NavItem[]) => (
         <section className="mb-7" aria-label={label} key={label}>
@@ -91,7 +107,7 @@ export function AppSidebar({
                                 strokeWidth={1.8}
                             />
                             <span>{item}</span>
-                            {item === "Agents" && (
+                            {item === "Agents" && agentCount !== null && (
                                 <span className="ml-auto rounded-md border border-border/80 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                                     {agentCount}
                                 </span>
@@ -161,6 +177,10 @@ export function AppSidebar({
                             onClose={onAccountClose}
                             isDark={isDark}
                             onThemeToggle={onThemeToggle}
+                            identity={identity}
+                            isLoggingOut={isLoggingOut}
+                            logoutError={logoutError}
+                            onLogout={onLogout}
                         />
                     )}
                     <button
@@ -171,14 +191,14 @@ export function AppSidebar({
                         className="flex w-full items-center gap-2.5 rounded-lg text-left transition hover:bg-accent/60"
                     >
                         <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[#302d46] text-[11px] font-semibold text-[#c8c2ff]">
-                            JD
+                            {accountInitials || "AS"}
                         </span>
                         <span className="min-w-0 flex-1">
                             <span className="block truncate text-xs font-medium">
-                                Jordan Davis
+                                {identity.displayName}
                             </span>
                             <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">
-                                jordan@studio.dev
+                                {identity.email ?? "Signed in"}
                             </span>
                         </span>
                         <ChevronDown

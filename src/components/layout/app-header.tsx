@@ -4,9 +4,11 @@ import { useRef } from "react";
 import { Menu, Search } from "lucide-react";
 import { AccountMenu } from "@/components/shared/account-menu";
 import { NotificationPopover } from "@/components/shared/notification-popover";
+import type { AccountIdentity } from "@/types/auth";
 
 type AppHeaderProps = {
     activePage: string;
+    identity: AccountIdentity;
     mobileNavigationOpen: boolean;
     onOpenMobileNavigation: () => void;
     searchOpen: boolean;
@@ -20,10 +22,14 @@ type AppHeaderProps = {
     onAccountSelect: (page: string) => void;
     isDark: boolean;
     onThemeToggle: () => void;
+    isLoggingOut: boolean;
+    logoutError: string;
+    onLogout: () => Promise<void>;
 };
 
 export function AppHeader({
     activePage,
+    identity,
     mobileNavigationOpen,
     onOpenMobileNavigation,
     searchOpen,
@@ -37,8 +43,18 @@ export function AppHeader({
     onAccountSelect,
     isDark,
     onThemeToggle,
+    isLoggingOut,
+    logoutError,
+    onLogout,
 }: AppHeaderProps) {
     const accountContainerRef = useRef<HTMLDivElement>(null);
+    const accountInitials = identity.displayName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((part) => part[0])
+        .join("")
+        .toUpperCase();
 
     return (
         <header className="flex h-17 items-center justify-between border-b border-border/70 px-4 sm:px-7 lg:px-10">
@@ -88,6 +104,10 @@ export function AppHeader({
                             onSelect={onAccountSelect}
                             isDark={isDark}
                             onThemeToggle={onThemeToggle}
+                            identity={identity}
+                            isLoggingOut={isLoggingOut}
+                            logoutError={logoutError}
+                            onLogout={onLogout}
                         />
                     )}
                     <button
@@ -98,7 +118,7 @@ export function AppHeader({
                         aria-label="Open account settings"
                         className="flex size-8 items-center justify-center rounded-full bg-[#302d46] text-[11px] font-semibold text-[#c8c2ff] transition hover:ring-2 hover:ring-primary/40"
                     >
-                        JD
+                        {accountInitials || "AS"}
                     </button>
                 </div>
             </div>

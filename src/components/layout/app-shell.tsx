@@ -1,6 +1,7 @@
 "use client";
 
 import {
+    useCallback,
     useEffect,
     useState,
     useSyncExternalStore,
@@ -14,11 +15,14 @@ import { MobileNavigation } from "@/components/layout/mobile-navigation";
 import { WorkspaceSearch } from "@/components/shared/workspace-search";
 import { AppShellContext } from "@/components/layout/app-shell-context";
 import { useAgents } from "@/features/agents/agents-context";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import type { AccountIdentity } from "@/types/auth";
 
 type ThemeMode = "system" | "light" | "dark";
 const THEME_STORAGE_KEY = "agentos-theme";
 
 type AppShellProps = {
+    identity: AccountIdentity;
     children: ReactNode;
 };
 
@@ -60,8 +64,10 @@ function getServerSystemTheme(): boolean {
 
 function RoutePageSync({
     onNavigate,
+    onRouteChange,
 }: {
     onNavigate: (page: string) => void;
+    onRouteChange: () => void;
 }) {
     const pathname = usePathname();
 
@@ -73,12 +79,16 @@ function RoutePageSync({
         }
     }, [onNavigate, pathname]);
 
+    useEffect(() => {
+        onRouteChange();
+    }, [onRouteChange, pathname]);
+
     return null;
 }
 
-export function AppShell({ children }: AppShellProps) {
+export function AppShell({ identity, children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
-    const { agents } = useAgents();
+    const { agents, isHydrationReady } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
     const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
@@ -87,6 +97,8 @@ export function AppShell({ children }: AppShellProps) {
     const [accountOpen, setAccountOpen] = useState<"sidebar" | "header" | null>(
         null,
     );
+    const [isLoggingOut, setIsLoggingOut] = useState(false);
+    const [logoutError, setLogoutError] = useState("");
     const themeMode = useSyncExternalStore(
         subscribeToTheme,
         getStoredTheme,
@@ -99,6 +111,27 @@ export function AppShell({ children }: AppShellProps) {
     );
     const isDark =
         themeMode === "dark" || (themeMode === "system" && systemDark);
+
+    const closeOverlays = useCallback(() => {
+        setMobileNavigationOpen(false);
+        setSearchOpen(false);
+        setNoticeOpen(false);
+        setAccountOpen(null);
+    }, []);
+
+    useEffect(() => {
+        const supabase = createSupabaseBrowserClient();
+        const {
+            data: { subscription },
+        } = supabase.auth.onAuthStateChange(() => closeOverlays());
+
+        return () => subscription.unsubscribe();
+    }, [closeOverlays]);
+
+    useEffect(() => {
+        window.addEventListener("resize", closeOverlays);
+        return () => window.removeEventListener("resize", closeOverlays);
+    }, [closeOverlays]);
 
     useEffect(() => {
         if (
@@ -175,10 +208,40 @@ export function AppShell({ children }: AppShellProps) {
         setNoticeOpen(false);
     };
 
+    const logOut = async () => {
+        if (isLoggingOut) return;
+
+        closeOverlays();
+        setLogoutError("");
+        setIsLoggingOut(true);
+        try {
+            const { error } =
+                await createSupabaseBrowserClient().auth.signOut();
+            if (error) {
+                setLogoutError("We couldn't log you out. Please try again.");
+                return;
+            }
+
+            router.replace("/login");
+            router.refresh();
+        } catch (error) {
+            if (error instanceof TypeError) {
+                setLogoutError(
+                    "The authentication service could not be reached. Check your connection and try again.",
+                );
+                return;
+            }
+            throw error;
+        } finally {
+            setIsLoggingOut(false);
+        }
+    };
+
     const sidebar = (placement: "desktop" | "mobile") => (
         <AppSidebar
             activePage={activePage}
-            agentCount={agents.length}
+            agentCount={isHydrationReady ? agents.length : null}
+            identity={identity}
             onNavigate={navigateToPage}
             onClose={
                 placement === "mobile"
@@ -191,15 +254,25 @@ export function AppShell({ children }: AppShellProps) {
             onAccountSelect={selectAccountItem}
             isDark={isDark}
             onThemeToggle={() => setThemeMode(isDark ? "light" : "dark")}
+            isLoggingOut={isLoggingOut}
+            logoutError={logoutError}
+            onLogout={logOut}
         />
     );
 
     return (
         <AppShellContext.Provider
-            value={{ activePage, navigate: navigateToPage }}
+            value={{
+                activePage,
+                displayName: identity.displayName,
+                navigate: navigateToPage,
+            }}
         >
             <Suspense fallback={null}>
-                <RoutePageSync onNavigate={setSelectedPage} />
+                <RoutePageSync
+                    onNavigate={setSelectedPage}
+                    onRouteChange={closeOverlays}
+                />
             </Suspense>
             <div className="h-dvh overflow-hidden bg-background text-foreground">
                 <div className="flex h-full min-h-0">
@@ -215,6 +288,7 @@ export function AppShell({ children }: AppShellProps) {
                     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
                         <AppHeader
                             activePage={activePage}
+                            identity={identity}
                             mobileNavigationOpen={mobileNavigationOpen}
                             onOpenMobileNavigation={() =>
                                 setMobileNavigationOpen(true)
@@ -236,6 +310,9 @@ export function AppShell({ children }: AppShellProps) {
                                 setThemeMode(isDark ? "light" : "dark")
                             }
                             onCloseNotice={() => setNoticeOpen(false)}
+                            isLoggingOut={isLoggingOut}
+                            logoutError={logoutError}
+                            onLogout={logOut}
                         />
                         {searchOpen && (
                             <WorkspaceSearch

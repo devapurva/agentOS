@@ -4,6 +4,7 @@ import { createContext, useContext } from 'react'
 
 type AppShellContextValue = {
   activePage: string
+  displayName: string
   navigate: (page: string) => void
 }
 

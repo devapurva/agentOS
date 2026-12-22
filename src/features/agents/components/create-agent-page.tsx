@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import {
     type Agent,
+    type AgentInput,
     type AgentCategory,
     type AgentIconId,
     type AgentResponseStyle,
@@ -88,6 +89,10 @@ function isProvider(value: string): value is Provider {
     return Object.keys(modelOptions).some((provider) => provider === value);
 }
 
+function getErrorMessage(error: unknown) {
+    return error instanceof Error ? error.message : "An unexpected error occurred.";
+}
+
 function SectionHeading({
     number,
     title,
@@ -121,10 +126,13 @@ export function CreateAgentPage() {
 export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
     const router = useRouter();
     const {
-        agents,
         addAgent,
         updateAgent,
         isHydrationReady,
+        loadStatus,
+        loadError,
+        retryLoad,
+        isCreating,
     } = useAgents();
     const initialProvider =
         agent && isProvider(agent.provider) ? agent.provider : "Anthropic";
@@ -174,6 +182,7 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
     });
     const [attemptedSave, setAttemptedSave] = useState(false);
     const [saveError, setSaveError] = useState("");
+    const [isSaving, setIsSaving] = useState(false);
 
     const selectedAvatar =
         avatarOptions.find((option) => option.label === avatar) ??
@@ -212,17 +221,21 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
         mode === "edit" ? `/agents/${agent.id}` : "/agents";
     const handleCancel = () => router.push(returnHref);
 
-    const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        if (isSaving || (mode === "create" && isCreating)) return;
         setAttemptedSave(true);
         setSaveError("");
         if (!name.trim() || !instructions.trim() || !validTokens) return;
         if (!isHydrationReady) {
-            setSaveError("Agent data is still loading. Please try again.");
+            setSaveError(
+                loadStatus === "error"
+                    ? `Agent data could not be loaded: ${loadError}`
+                    : "Agent data is still loading. Please try again.",
+            );
             return;
         }
 
-        const now = new Date().toISOString();
         const configuration = {
             category,
             systemInstructions: instructions.trim(),
@@ -233,14 +246,6 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
         };
 
         if (mode === "edit") {
-            const previousTimestamp = agent.updatedAt
-                ? Date.parse(agent.updatedAt)
-                : 0;
-            const currentTimestamp = new Date();
-            const updatedAt =
-                currentTimestamp.getTime() <= previousTimestamp
-                    ? new Date(previousTimestamp + 1).toISOString()
-                    : currentTimestamp.toISOString();
             const updatedAgent: Agent = {
                 ...agent,
                 name: name.trim(),
@@ -248,55 +253,41 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                 iconId: selectedAvatar.iconId,
                 provider,
                 model,
-                createdAt: agent.createdAt ?? now,
-                updatedAt,
-                updated: "Updated just now",
                 configuration,
             };
-            const result = updateAgent(updatedAgent);
-            if (result.status === "not-found") {
+            setIsSaving(true);
+            try {
+                const savedAgent = await updateAgent(updatedAgent);
+                router.push(`/agents/${savedAgent.id}`);
+            } catch (error) {
                 setSaveError(
-                    "This agent is no longer available. Return to Agents and try again.",
+                    `Could not save changes: ${getErrorMessage(error)}`,
                 );
-                return;
+            } finally {
+                setIsSaving(false);
             }
-            router.push(`/agents/${result.agent.id}`);
             return;
         }
 
-        const baseId =
-            name
-                .trim()
-                .toLowerCase()
-                .replace(/[^a-z0-9]+/g, "-")
-                .replace(/^-|-$/g, "") || "agent";
-        let id = baseId;
-        let suffix = 2;
-        while (agents.some((agent) => agent.id === id)) {
-            id = `${baseId}-${suffix}`;
-            suffix += 1;
-        }
-
-        const newAgent: Agent = {
-            id,
+        const newAgent: AgentInput = {
             name: name.trim(),
             description: description.trim(),
             iconId: selectedAvatar.iconId,
             status: "Inactive",
             provider,
             model,
-            tasks: 0,
-            lastActive: "Never",
-            successRate: "—",
-            updated: "Created just now",
-            createdAt: now,
-            updatedAt: now,
-            history: [],
             configuration,
         };
 
-        const result = addAgent(newAgent);
-        router.push(`/agents/${result.agent.id}`);
+        setIsSaving(true);
+        try {
+            const savedAgent = await addAgent(newAgent);
+            router.push(`/agents/${savedAgent.id}`);
+        } catch (error) {
+            setSaveError(`Could not create agent: ${getErrorMessage(error)}`);
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     const toggleOptions: {
@@ -345,8 +336,18 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                 <div className="hidden items-center justify-end sm:flex">
                     <FormActions
                         formId={formId}
-                        saveLabel={saveLabel}
-                        disabled={!isHydrationReady}
+                        saveLabel={
+                            isSaving
+                                ? mode === "create"
+                                    ? "Creating..."
+                                    : "Saving..."
+                                : saveLabel
+                        }
+                        disabled={
+                            !isHydrationReady ||
+                            isSaving ||
+                            (mode === "create" && isCreating)
+                        }
                         onCancel={handleCancel}
                     />
                 </div>
@@ -359,6 +360,21 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                 className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px]"
             >
                 <div className="flex min-w-0 flex-col gap-5">
+                    {loadStatus === "error" && (
+                        <div
+                            role="alert"
+                            className="rounded-lg border border-destructive/30 bg-card px-3.5 py-3 text-xs text-muted-foreground"
+                        >
+                            <p>Agent data could not be loaded: {loadError}</p>
+                            <button
+                                type="button"
+                                onClick={retryLoad}
+                                className="mt-2 font-medium text-primary hover:underline"
+                            >
+                                Try again
+                            </button>
+                        </div>
+                    )}
                     <section className="min-w-0 rounded-xl border border-border/80 bg-card p-4 sm:p-6">
                         <SectionHeading
                             number="01"
@@ -943,10 +959,10 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                     </section>
                     <div className="rounded-xl border border-border/80 bg-muted/30 p-4">
                         <p className="text-xs font-medium">
-                            Local configuration
+                            Saved configuration
                         </p>
                         <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                            Agent settings are saved in this browser. Model
+                            Agent settings are saved to Supabase. Model
                             execution is not connected.
                         </p>
                     </div>
@@ -961,8 +977,18 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                 <FormActions
                     mobile
                     formId={formId}
-                    saveLabel={saveLabel}
-                    disabled={!isHydrationReady}
+                    saveLabel={
+                        isSaving
+                            ? mode === "create"
+                                ? "Creating..."
+                                : "Saving..."
+                            : saveLabel
+                    }
+                    disabled={
+                        !isHydrationReady ||
+                        isSaving ||
+                        (mode === "create" && isCreating)
+                    }
                     onCancel={handleCancel}
                 />
             </div>

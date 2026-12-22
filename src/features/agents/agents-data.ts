@@ -57,6 +57,17 @@ export type Agent = {
     configuration?: AgentConfiguration;
 };
 
+export type AgentInput = Pick<
+    Agent,
+    | "name"
+    | "description"
+    | "iconId"
+    | "status"
+    | "provider"
+    | "model"
+    | "configuration"
+>;
+
 export function isAgentIconId(value: unknown): value is AgentIconId {
     return (
         typeof value === "string" &&
