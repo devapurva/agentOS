@@ -48,7 +48,7 @@ Open <http://localhost:3000> after starting the development server. The root rou
 
 ## Agents management
 
-The Agents workspace is available at `/agents`, with detail pages at `/agents/[id]`. Search and status filters run locally against mock data. The `/agents/new` creation page adds new agents to in-memory frontend state for the current session only; refreshing clears them. There is no database persistence or provider connection. Editing remains a placeholder, and duplication and deletion are intentionally not implemented.
+The Agents workspace is available at `/agents`, with detail pages at `/agents/[id]`. Search and status filters run locally against agent data stored in versioned browser `localStorage`. Creation, editing, duplication, deletion, and Active/Inactive status changes are managed in the shared Agents provider. If browser storage is unavailable or a write fails, changes remain available for the current session and the UI reports that they were not saved; unreadable stored data is left untouched. Agent status is configuration only and does not start or stop an execution process. Execution metrics remain sample data, and there is no database or provider connection.
 
 ## Architecture
 

@@ -1,17 +1,16 @@
-import {
-    Bot,
-    Code2,
-    FileText,
-    Headphones,
-    Mail,
-    Search,
-    Sparkles,
-    Users,
-    type LucideIcon,
-} from "lucide-react";
-
 export type AgentStatus = "Active" | "Inactive";
 export type AgentStatusFilter = "All" | AgentStatus;
+export const agentIconIds = [
+    "bot",
+    "code",
+    "file-text",
+    "headphones",
+    "mail",
+    "search",
+    "sparkles",
+    "users",
+] as const;
+export type AgentIconId = (typeof agentIconIds)[number];
 
 export type AgentExecution = {
     title: string;
@@ -44,7 +43,9 @@ export type Agent = {
     id: string;
     name: string;
     description: string;
-    icon: LucideIcon;
+    iconId: AgentIconId;
+    createdAt?: string;
+    updatedAt?: string;
     status: AgentStatus;
     provider: string;
     model: string;
@@ -56,13 +57,20 @@ export type Agent = {
     configuration?: AgentConfiguration;
 };
 
+export function isAgentIconId(value: unknown): value is AgentIconId {
+    return (
+        typeof value === "string" &&
+        agentIconIds.some((iconId) => iconId === value)
+    );
+}
+
 export const agents: Agent[] = [
     {
         id: "research-assistant",
         name: "Research Assistant",
         description:
             "Finds credible sources and turns complex topics into concise research briefs.",
-        icon: Search,
+        iconId: "search",
         status: "Active",
         provider: "Anthropic",
         model: "Claude 3.7 Sonnet",
@@ -96,7 +104,7 @@ export const agents: Agent[] = [
         name: "Customer Support Agent",
         description:
             "Resolves common customer questions with clear, on-brand responses.",
-        icon: Headphones,
+        iconId: "headphones",
         status: "Active",
         provider: "OpenAI",
         model: "GPT-4.1",
@@ -130,7 +138,7 @@ export const agents: Agent[] = [
         name: "Code Review Agent",
         description:
             "Reviews pull requests for correctness, maintainability, and security issues.",
-        icon: Code2,
+        iconId: "code",
         status: "Active",
         provider: "Anthropic",
         model: "Claude 3.7 Sonnet",
@@ -158,7 +166,7 @@ export const agents: Agent[] = [
         name: "Content Writer",
         description:
             "Creates polished first drafts for product updates, newsletters, and campaigns.",
-        icon: FileText,
+        iconId: "file-text",
         status: "Active",
         provider: "Google",
         model: "Gemini 2.5 Pro",
@@ -186,7 +194,7 @@ export const agents: Agent[] = [
         name: "Data Analyst",
         description:
             "Answers business questions with structured analysis and readable summaries.",
-        icon: Sparkles,
+        iconId: "sparkles",
         status: "Active",
         provider: "OpenAI",
         model: "GPT-4.1",
@@ -214,7 +222,7 @@ export const agents: Agent[] = [
         name: "Lead Qualification Agent",
         description:
             "Prioritizes inbound leads using fit signals and qualification criteria.",
-        icon: Users,
+        iconId: "users",
         status: "Inactive",
         provider: "Anthropic",
         model: "Claude 3.5 Haiku",
@@ -242,7 +250,7 @@ export const agents: Agent[] = [
         name: "Documentation Assistant",
         description:
             "Keeps technical guides consistent, accurate, and easy to navigate.",
-        icon: Bot,
+        iconId: "bot",
         status: "Inactive",
         provider: "Google",
         model: "Gemini 2.0 Flash",
@@ -264,7 +272,7 @@ export const agents: Agent[] = [
         name: "Email Assistant",
         description:
             "Prepares thoughtful, context-aware replies for your review.",
-        icon: Mail,
+        iconId: "mail",
         status: "Inactive",
         provider: "OpenAI",
         model: "GPT-4.1 mini",
