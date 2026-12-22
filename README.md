@@ -1,6 +1,6 @@
 # AgentOS — AI Agent Operations Studio
 
-AgentOS is a SaaS platform planned for creating, configuring, executing, and monitoring AI agents. This repository contains the application foundation, framework, styling/tooling configuration, shared architecture, and Supabase database schema. Authentication, database-backed agent CRUD, and AI provider integrations are not implemented yet.
+AgentOS is a SaaS platform planned for creating, configuring, executing, and monitoring AI agents. This repository contains the application foundation, framework, styling/tooling configuration, shared architecture, and Supabase database schema. Email/password authentication is implemented; database-backed agent CRUD and AI provider integrations are not implemented yet.
 
 ## Product objectives
 
@@ -19,7 +19,7 @@ AgentOS is a SaaS platform planned for creating, configuring, executing, and mon
 - ESLint
 - npm and Git
 
-Supabase browser/server client utilities and a database migration are provided; authentication and application data access are not connected yet.
+Supabase browser/server client utilities provide email/password authentication and session handling. The existing agent experience remains backed by mock data and browser storage.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ npm run build     # Create a production build
 npm start         # Serve the production build (after npm run build)
 ```
 
-Open <http://localhost:3000> after starting the development server. The root route redirects to `/dashboard`.
+Open <http://localhost:3000> after starting the development server. The root route redirects to `/dashboard`, which requires authentication.
 
 ## Supabase database foundation
 
@@ -57,12 +57,26 @@ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
 
 The clients report a clear error if either variable is missing. No service-role key is used. `.env.local` is ignored by Git.
 
+### Configure Supabase Auth redirects
+
+In the Supabase Dashboard, open **Authentication → URL Configuration**:
+
+1. Set the local **Site URL** to `http://localhost:3000`.
+2. Add `http://localhost:3000/auth/callback` to the allowed **Redirect URLs**.
+3. For each deployed environment, add its exact callback URL, such as `https://your-domain.example/auth/callback`, and set the appropriate Site URL.
+
+Signup email links return to `/auth/callback`; that route exchanges the authorization code for a session. Do not allow arbitrary redirect URLs.
+
 ### Apply the database migration
 
 1. Open the Supabase project Dashboard and select **SQL Editor**.
 2. Open `supabase/migrations/20261222000000_database_foundation.sql` in this repository.
 3. Paste the complete migration into a new SQL Editor query and run it once.
-4. Confirm it completes successfully; this creates `profiles`, `agents`, `executions`, their indexes, timestamp triggers, and RLS policies. It does not create a profile automatically or insert sample records.
+4. Confirm it completes successfully; this creates `profiles`, `agents`, `executions`, their indexes, timestamp triggers, and RLS policies. It does not insert sample records.
+
+### Profile creation trigger migration
+
+The separate migration `supabase/migrations/20261222010000_create_profile_on_signup.sql` creates a profile row after a new Auth user is inserted. It is intentionally not applied automatically. Review the complete SQL before running it manually in the Supabase SQL Editor; without this trigger, signups still work but do not automatically populate `public.profiles`.
 
 ### Verify tables and RLS
 
@@ -95,7 +109,7 @@ The policies should target `authenticated`, with no anonymous policies.
 - `tasks`, `lastActive`, `successRate`, and `updated` are UI/metric display values, not agent configuration or persisted execution records. Mock `history` entries are not copied; future execution rows represent the same concepts through `task_description`, timestamps, `duration_ms`, and `status`.
 - `executions` records task description, input/output/error, status, start/completion times, duration, and optional input/output/total token counts. Its planned lifecycle vocabulary is `pending` (queued), `running`, `succeeded`, `failed`, or `cancelled`; the last three are terminal outcomes. These persisted states are distinct from the existing dashboard's mock display labels.
 
-These clients and tables establish the foundation only; existing agent management continues to use its current mock data and browser storage.
+Authentication uses Supabase email/password sessions, while existing agent management continues to use its current mock data and browser storage.
 
 ## Agents management
 
@@ -106,12 +120,14 @@ The Agents workspace is available at `/agents`, with detail pages at `/agents/[i
 ```text
 src/
 	app/
-		(auth)/           # Reserved for future authentication routes; no auth today
+		(auth)/           # Login and signup routes
+		auth/callback/    # Email-confirmation code exchange
 		(dashboard)/      # Dashboard shell and workspace routes
 		api/              # Reserved for future server endpoints
 		globals.css       # Tailwind CSS entry point and global design tokens
 		layout.tsx        # Root document, shared styles, and metadata
-		page.tsx          # Intentionally empty initial route
+		page.tsx          # Redirects to the dashboard
+	proxy.ts            # Refreshes Supabase sessions and preserves auth cookies
 	components/
 		ui/               # shadcn/ui primitives, added on demand
 		layout/           # Reusable application shell pieces
