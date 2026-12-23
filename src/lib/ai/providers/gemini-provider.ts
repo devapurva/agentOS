@@ -1,0 +1,79 @@
+import "server-only";
+
+import { ApiError, GoogleGenAI } from "@google/genai";
+import { AIProviderError } from "@/lib/ai/errors";
+import type { AIProvider } from "@/lib/ai/types";
+
+const REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_MODEL = "gemini-3.8-flash";
+
+function getProviderError(error: unknown) {
+    if (error instanceof ApiError) {
+        if (error.status === 429) return new AIProviderError("rate_limit");
+        if (error.status === 408 || error.status === 504) {
+            return new AIProviderError("timeout");
+        }
+        if (error.status === 401 || error.status === 403) {
+            return new AIProviderError("configuration");
+        }
+    }
+
+    if (error instanceof Error) {
+        if (error.name === "TimeoutError" || error.name === "AbortError") {
+            return new AIProviderError("timeout");
+        }
+
+        if ("code" in error && typeof error.code === "string") {
+            if (
+                error.code === "ETIMEDOUT" ||
+                error.code === "UND_ERR_CONNECT_TIMEOUT"
+            ) {
+                return new AIProviderError("timeout");
+            }
+        }
+    }
+
+    return new AIProviderError("unavailable");
+}
+
+export class GeminiAIProvider implements AIProvider {
+    readonly name = "gemini" as const;
+    private readonly client: GoogleGenAI;
+    private readonly model: string;
+
+    constructor(apiKey: string) {
+        this.client = new GoogleGenAI({
+            apiKey,
+            httpOptions: {
+                timeout: REQUEST_TIMEOUT_MS,
+                retryOptions: { attempts: 1 },
+            },
+        });
+        this.model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+    }
+
+    async generateResponse(prompt: string) {
+        try {
+            const response = await this.client.models.generateContent({
+                model: this.model,
+                contents: prompt,
+                config: {
+                    maxOutputTokens: 256,
+                    temperature: 0.2,
+                    httpOptions: {
+                        timeout: REQUEST_TIMEOUT_MS,
+                        retryOptions: { attempts: 1 },
+                    },
+                },
+            });
+            const text = response.text?.trim();
+
+            if (!text) throw new AIProviderError("empty_response");
+
+            return text;
+        } catch (error) {
+            if (error instanceof AIProviderError) throw error;
+            throw getProviderError(error);
+        }
+    }
+}

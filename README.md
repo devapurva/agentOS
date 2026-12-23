@@ -57,6 +57,18 @@ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
 
 The clients report a clear error if either variable is missing. No service-role key is used. `.env.local` is ignored by Git.
 
+### AI provider integration
+
+The authenticated `POST /api/ai/respond` endpoint accepts a JSON body containing a `prompt` string (up to 4,000 characters) and returns either `{ "data": { "response": "...", "provider": "mock" }, "error": null }` or a sanitized error object. Configure these server-only variables in `.env.local`:
+
+```text
+AI_PROVIDER=gemini
+GEMINI_API_KEY
+GEMINI_MODEL=gemini-3.8-flash
+```
+
+Set `AI_PROVIDER=mock` to use the deterministic local provider. If `AI_PROVIDER` is unset, or Gemini is selected without a key, the endpoint uses mock mode. Gemini API failures are reported as sanitized errors and do not switch providers. Never prefix the Gemini key with `NEXT_PUBLIC_` or expose it to client code.
+
 ### Configure Supabase Auth redirects
 
 In the Supabase Dashboard, open **Authentication → URL Configuration**:
@@ -125,7 +137,7 @@ src/
 		(auth)/           # Login and signup routes
 		auth/callback/    # Email-confirmation code exchange
 		(dashboard)/      # Dashboard shell and workspace routes
-		api/              # Reserved for future server endpoints
+		api/              # Authenticated server endpoints
 		globals.css       # Tailwind CSS entry point and global design tokens
 		layout.tsx        # Root document, shared styles, and metadata
 		page.tsx          # Redirects to the dashboard
@@ -144,6 +156,7 @@ src/
 	lib/
 		constants.ts      # App-wide constants
 		utils.ts          # Shared class-name utility
+		ai/               # Server-only AI provider abstraction and implementations
 		supabase/         # Browser/server clients and environment validation
 	types/              # Shared TypeScript types
 	config/             # Centralized configuration
