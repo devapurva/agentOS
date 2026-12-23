@@ -17,6 +17,7 @@ import {
 } from "@/features/agents/agents-data";
 import { getAgentIcon } from "@/features/agents/agent-icons";
 import { useAgents } from "@/features/agents/agents-context";
+import type { AgentTemplate } from "@/features/templates/templates-data";
 
 const categories: AgentCategory[] = [
     "Research",
@@ -78,8 +79,18 @@ type CapabilityKey =
     | "conversationContext";
 
 type AgentFormPageProps =
-    | { mode: "create"; agent?: never }
-    | { mode: "edit"; agent: Agent };
+    | {
+          mode: "create";
+          agent?: never;
+          template?: AgentTemplate;
+          templateNotFound?: boolean;
+      }
+    | {
+          mode: "edit";
+          agent: Agent;
+          template?: never;
+          templateNotFound?: never;
+      };
 
 function isAgentCategory(value: string): value is AgentCategory {
     return categories.some((category) => category === value);
@@ -119,11 +130,28 @@ function SectionHeading({
     );
 }
 
-export function CreateAgentPage() {
-    return <AgentFormPage mode="create" />;
+export function CreateAgentPage({
+    template,
+    templateNotFound = false,
+}: {
+    template?: AgentTemplate;
+    templateNotFound?: boolean;
+}) {
+    return (
+        <AgentFormPage
+            mode="create"
+            template={template}
+            templateNotFound={templateNotFound}
+        />
+    );
 }
 
-export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
+export function AgentFormPage({
+    mode,
+    agent,
+    template,
+    templateNotFound = false,
+}: AgentFormPageProps) {
     const router = useRouter();
     const {
         addAgent,
@@ -135,50 +163,82 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
         isCreating,
     } = useAgents();
     const initialProvider =
-        agent && isProvider(agent.provider) ? agent.provider : "Anthropic";
+        template && isProvider(template.provider)
+            ? template.provider
+            : agent && isProvider(agent.provider)
+              ? agent.provider
+              : "Anthropic";
+    const templateIconId = template?.iconId ?? agent?.iconId;
     const initialIcon =
-        agent &&
-        avatarOptions.find((option) => option.iconId === agent.iconId);
-    const [name, setName] = useState(agent?.name ?? "");
-    const [description, setDescription] = useState(agent?.description ?? "");
+        templateIconId &&
+        avatarOptions.find((option) => option.iconId === templateIconId);
+    const [name, setName] = useState(template?.name ?? agent?.name ?? "");
+    const [description, setDescription] = useState(
+        template?.description ?? agent?.description ?? "",
+    );
     const [category, setCategory] = useState<AgentCategory>(
-        agent?.configuration?.category ?? "Research",
+        template?.configuration.category ??
+            agent?.configuration?.category ??
+            "Research",
     );
     const [avatar, setAvatar] =
         useState<(typeof avatarOptions)[number]["label"]>(
             initialIcon?.label ?? "Bot",
         );
     const [instructions, setInstructions] = useState(
-        agent?.configuration?.systemInstructions ?? "",
+        template?.configuration.systemInstructions ??
+            agent?.configuration?.systemInstructions ??
+            "",
     );
     const [provider, setProvider] = useState<Provider>(initialProvider);
     const [model, setModel] = useState<string>(
-        agent &&
-            agent.provider === initialProvider &&
+        template &&
+            template.provider === initialProvider &&
             modelOptions[initialProvider].some(
-                (option) => option === agent.model,
+                (option) => option === template.model,
             )
-            ? agent.model
-            : modelOptions[initialProvider][0],
+            ? template.model
+            : agent &&
+                agent.provider === initialProvider &&
+                modelOptions[initialProvider].some(
+                    (option) => option === agent.model,
+                )
+              ? agent.model
+              : modelOptions[initialProvider][0],
     );
     const [temperature, setTemperature] = useState(
-        agent?.configuration?.temperature ?? 0.4,
+        template?.configuration.temperature ??
+            agent?.configuration?.temperature ??
+            0.4,
     );
     const [tokens, setTokens] = useState(
-        String(agent?.configuration?.maxOutputTokens ?? 2048),
+        String(
+            template?.configuration.maxOutputTokens ??
+                agent?.configuration?.maxOutputTokens ??
+                2048,
+        ),
     );
     const [responseStyle, setResponseStyle] =
         useState<AgentResponseStyle>(
-            agent?.configuration?.responseStyle ?? "Balanced",
+            template?.configuration.responseStyle ??
+                agent?.configuration?.responseStyle ??
+                "Balanced",
         );
     const [capabilities, setCapabilities] = useState<
         Record<CapabilityKey, boolean>
     >({
         structuredResponses:
-            agent?.configuration?.structuredResponses ?? false,
-        webResearch: agent?.configuration?.webResearch ?? true,
+            template?.configuration.structuredResponses ??
+            agent?.configuration?.structuredResponses ??
+            false,
+        webResearch:
+            template?.configuration.webResearch ??
+            agent?.configuration?.webResearch ??
+            true,
         conversationContext:
-            agent?.configuration?.conversationContext ?? true,
+            template?.configuration.conversationContext ??
+            agent?.configuration?.conversationContext ??
+            true,
     });
     const [attemptedSave, setAttemptedSave] = useState(false);
     const [saveError, setSaveError] = useState("");
@@ -332,6 +392,11 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                             ? "Configure your agent's identity, instructions, and behavior."
                             : "Update your agent's identity, instructions, and behavior."}
                     </p>
+                    {mode === "create" && template && (
+                        <p className="mt-3 inline-flex rounded-full border border-primary/25 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                            Creating from {template.name} template
+                        </p>
+                    )}
                 </div>
                 <div className="hidden items-center justify-end sm:flex">
                     <FormActions
@@ -360,6 +425,15 @@ export function AgentFormPage({ mode, agent }: AgentFormPageProps) {
                 className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px]"
             >
                 <div className="flex min-w-0 flex-col gap-5">
+                    {mode === "create" && templateNotFound && (
+                        <p
+                            role="status"
+                            className="rounded-lg border border-border bg-muted/40 px-3.5 py-3 text-xs text-muted-foreground"
+                        >
+                            That template could not be found. You can create a
+                            new agent from a blank form.
+                        </p>
+                    )}
                     {loadStatus === "error" && (
                         <div
                             role="alert"

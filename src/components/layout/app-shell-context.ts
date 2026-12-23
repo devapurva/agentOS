@@ -2,9 +2,15 @@
 
 import { createContext, useContext } from 'react'
 
+export type ThemeMode = 'system' | 'light' | 'dark'
+
 type AppShellContextValue = {
   activePage: string
   displayName: string
+  email: string | null
+  themeMode: ThemeMode
+  setThemeMode: (themeMode: ThemeMode) => void
+  updateDisplayName: (displayName: string) => void
   navigate: (page: string) => void
 }
 

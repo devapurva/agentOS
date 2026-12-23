@@ -13,13 +13,17 @@ import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileNavigation } from "@/components/layout/mobile-navigation";
 import { WorkspaceSearch } from "@/components/shared/workspace-search";
-import { AppShellContext } from "@/components/layout/app-shell-context";
+import {
+    AppShellContext,
+    type ThemeMode,
+} from "@/components/layout/app-shell-context";
 import { useAgents } from "@/features/agents/agents-context";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { AccountIdentity } from "@/types/auth";
 
-type ThemeMode = "system" | "light" | "dark";
 const THEME_STORAGE_KEY = "agentos-theme";
+let fallbackThemeMode: ThemeMode = "system";
+let themeStorageUnavailable = false;
 
 type AppShellProps = {
     identity: AccountIdentity;
@@ -27,19 +31,30 @@ type AppShellProps = {
 };
 
 function getStoredTheme(): ThemeMode {
-    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return storedTheme === "light" ||
-        storedTheme === "dark" ||
-        storedTheme === "system"
-        ? storedTheme
-        : "system";
+    if (themeStorageUnavailable) return fallbackThemeMode;
+
+    try {
+        const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+        return storedTheme === "light" ||
+            storedTheme === "dark" ||
+            storedTheme === "system"
+            ? storedTheme
+            : "system";
+    } catch {
+        themeStorageUnavailable = true;
+        return fallbackThemeMode;
+    }
 }
 
 function subscribeToTheme(callback: () => void) {
-    window.addEventListener("storage", callback);
+    const handleStorage = () => {
+        themeStorageUnavailable = false;
+        callback();
+    };
+    window.addEventListener("storage", handleStorage);
     window.addEventListener("agentos-theme-change", callback);
     return () => {
-        window.removeEventListener("storage", callback);
+        window.removeEventListener("storage", handleStorage);
         window.removeEventListener("agentos-theme-change", callback);
     };
 }
@@ -76,6 +91,10 @@ function RoutePageSync({
             onNavigate("Agents");
         } else if (pathname === "/dashboard") {
             onNavigate("Overview");
+        } else if (pathname === "/templates") {
+            onNavigate("Templates");
+        } else if (pathname === "/settings") {
+            onNavigate("Settings");
         }
     }, [onNavigate, pathname]);
 
@@ -88,6 +107,7 @@ function RoutePageSync({
 
 export function AppShell({ identity, children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
+    const [currentIdentity, setCurrentIdentity] = useState(identity);
     const { agents, isHydrationReady } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
@@ -158,7 +178,14 @@ export function AppShell({ identity, children }: AppShellProps) {
     }, [accountOpen, mobileNavigationOpen, noticeOpen, searchOpen]);
 
     const setThemeMode = (nextTheme: ThemeMode) => {
-        window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+        fallbackThemeMode = nextTheme;
+        try {
+            window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+            themeStorageUnavailable = false;
+        } catch (error) {
+            themeStorageUnavailable = true;
+            console.error("Unable to persist the theme preference.", error);
+        }
         window.dispatchEvent(new Event("agentos-theme-change"));
     };
 
@@ -197,13 +224,23 @@ export function AppShell({ identity, children }: AppShellProps) {
         } else if (page === "Overview") {
             setSelectedPage(page);
             router.push("/dashboard");
+        } else if (page === "Templates") {
+            setSelectedPage(page);
+            router.push("/templates");
+        } else if (page === "Settings") {
+            setSelectedPage(page);
+            router.push("/settings");
         } else {
             setSelectedPage(page);
         }
     };
 
     const selectAccountItem = (page: string) => {
-        if (page !== "Log out") setSelectedPage(page);
+        if (page === "Settings") {
+            navigateToPage(page);
+        } else if (page !== "Log out") {
+            setSelectedPage(page);
+        }
         setAccountOpen(null);
         setNoticeOpen(false);
     };
@@ -241,7 +278,7 @@ export function AppShell({ identity, children }: AppShellProps) {
         <AppSidebar
             activePage={activePage}
             agentCount={isHydrationReady ? agents.length : null}
-            identity={identity}
+            identity={currentIdentity}
             onNavigate={navigateToPage}
             onClose={
                 placement === "mobile"
@@ -264,7 +301,15 @@ export function AppShell({ identity, children }: AppShellProps) {
         <AppShellContext.Provider
             value={{
                 activePage,
-                displayName: identity.displayName,
+                displayName: currentIdentity.displayName,
+                email: currentIdentity.email,
+                themeMode,
+                setThemeMode,
+                updateDisplayName: (displayName) =>
+                    setCurrentIdentity((current) => ({
+                        ...current,
+                        displayName,
+                    })),
                 navigate: navigateToPage,
             }}
         >
@@ -288,7 +333,7 @@ export function AppShell({ identity, children }: AppShellProps) {
                     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
                         <AppHeader
                             activePage={activePage}
-                            identity={identity}
+                            identity={currentIdentity}
                             mobileNavigationOpen={mobileNavigationOpen}
                             onOpenMobileNavigation={() =>
                                 setMobileNavigationOpen(true)

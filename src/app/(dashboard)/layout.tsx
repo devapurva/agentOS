@@ -36,6 +36,12 @@ async function DashboardRouteGuard({ children }: DashboardLayoutProps) {
 
     if (!user) redirect("/login");
 
+    const { data: profile } = await supabase
+        .from("profiles")
+        .select("display_name")
+        .eq("id", user.id)
+        .maybeSingle()
+        .overrideTypes<{ display_name: string | null }, { merge: false }>();
     const metadataDisplayName = user.user_metadata?.display_name;
     const emailName = user.email
         ?.split("@", 1)[0]
@@ -43,10 +49,16 @@ async function DashboardRouteGuard({ children }: DashboardLayoutProps) {
         .replace(/[._-]+/g, " ")
         .trim()
         .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
-    const displayName =
-        typeof metadataDisplayName === "string" && metadataDisplayName.trim()
+    const profileDisplayName = profile?.display_name?.trim();
+    const authDisplayName =
+        typeof metadataDisplayName === "string"
             ? metadataDisplayName.trim()
-            : emailName || "AgentOS user";
+            : "";
+    const displayName =
+        profileDisplayName ||
+        authDisplayName ||
+        emailName ||
+        "AgentOS user";
     const identity = { displayName, email: user.email ?? null };
 
     return (
