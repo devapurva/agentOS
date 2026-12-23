@@ -98,6 +98,7 @@ export function SettingsPage() {
                             autoComplete="name"
                             required
                             value={editedDisplayName}
+                            disabled={isSaving}
                             onChange={(event) => {
                                 setEditedDisplayName(event.target.value);
                                 setErrorMessage("");

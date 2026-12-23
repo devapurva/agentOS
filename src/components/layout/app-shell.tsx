@@ -236,8 +236,8 @@ export function AppShell({ identity, children }: AppShellProps) {
     };
 
     const selectAccountItem = (page: string) => {
-        if (page === "Settings") {
-            navigateToPage(page);
+        if (page === "Settings" || page === "Personalization") {
+            navigateToPage("Settings");
         } else if (page !== "Log out") {
             setSelectedPage(page);
         }
