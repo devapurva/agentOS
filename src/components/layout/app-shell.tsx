@@ -3,6 +3,8 @@
 import {
     useCallback,
     useEffect,
+    useLayoutEffect,
+    useRef,
     useState,
     useSyncExternalStore,
     Suspense,
@@ -13,33 +15,94 @@ import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileNavigation } from "@/components/layout/mobile-navigation";
 import { WorkspaceSearch } from "@/components/shared/workspace-search";
-import { AppShellContext } from "@/components/layout/app-shell-context";
+import {
+    AppShellContext,
+    type ThemeMode,
+} from "@/components/layout/app-shell-context";
 import { useAgents } from "@/features/agents/agents-context";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { AccountIdentity } from "@/types/auth";
+import type { User } from "@supabase/supabase-js";
 
-type ThemeMode = "system" | "light" | "dark";
 const THEME_STORAGE_KEY = "agentos-theme";
+let fallbackThemeMode: ThemeMode = "system";
+let themeStorageUnavailable = false;
 
 type AppShellProps = {
     identity: AccountIdentity;
     children: ReactNode;
 };
 
+type IdentityState = {
+    serverIdentity: AccountIdentity;
+    currentIdentity: AccountIdentity;
+};
+
+function areIdentitiesEqual(
+    first: AccountIdentity,
+    second: AccountIdentity,
+) {
+    return (
+        first.userId === second.userId &&
+        first.displayName === second.displayName &&
+        first.email === second.email
+    );
+}
+
+function getIdentityFromUser(user: User): AccountIdentity {
+    const metadataDisplayName = user.user_metadata?.display_name;
+    const emailName = user.email
+        ?.split("@", 1)[0]
+        .split("+", 1)[0]
+        .replace(/[._-]+/g, " ")
+        .trim()
+        .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+
+    return {
+        userId: user.id,
+        displayName:
+            (typeof metadataDisplayName === "string"
+                ? metadataDisplayName.trim()
+                : "") ||
+            emailName ||
+            "AgentOS user",
+        email: user.email ?? null,
+    };
+}
+
+function getSignedOutIdentity(): AccountIdentity {
+    return {
+        userId: null,
+        displayName: "AgentOS user",
+        email: null,
+    };
+}
+
 function getStoredTheme(): ThemeMode {
-    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return storedTheme === "light" ||
-        storedTheme === "dark" ||
-        storedTheme === "system"
-        ? storedTheme
-        : "system";
+    if (themeStorageUnavailable) return fallbackThemeMode;
+
+    try {
+        const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+        return storedTheme === "light" ||
+            storedTheme === "dark" ||
+            storedTheme === "system"
+            ? storedTheme
+            : "system";
+    } catch {
+        themeStorageUnavailable = true;
+        return fallbackThemeMode;
+    }
 }
 
 function subscribeToTheme(callback: () => void) {
-    window.addEventListener("storage", callback);
+    const handleStorage = () => {
+        themeStorageUnavailable = false;
+        callback();
+    };
+    window.addEventListener("storage", handleStorage);
     window.addEventListener("agentos-theme-change", callback);
     return () => {
-        window.removeEventListener("storage", callback);
+        window.removeEventListener("storage", handleStorage);
         window.removeEventListener("agentos-theme-change", callback);
     };
 }
@@ -76,6 +139,10 @@ function RoutePageSync({
             onNavigate("Agents");
         } else if (pathname === "/dashboard") {
             onNavigate("Overview");
+        } else if (pathname === "/templates") {
+            onNavigate("Templates");
+        } else if (pathname === "/settings") {
+            onNavigate("Settings");
         }
     }, [onNavigate, pathname]);
 
@@ -88,6 +155,34 @@ function RoutePageSync({
 
 export function AppShell({ identity, children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
+    const [identityState, setIdentityState] = useState<IdentityState>(() => ({
+        serverIdentity: identity,
+        currentIdentity: identity,
+    }));
+    let currentIdentity = identityState.currentIdentity;
+    if (!areIdentitiesEqual(identityState.serverIdentity, identity)) {
+        currentIdentity = identity;
+        setIdentityState({
+            serverIdentity: identity,
+            currentIdentity: identity,
+        });
+    }
+    const currentIdentityRef = useRef(currentIdentity);
+    const serverIdentityRef = useRef(identity);
+    const identityRequestVersionRef = useRef(0);
+    useLayoutEffect(() => {
+        if (!areIdentitiesEqual(serverIdentityRef.current, identity)) {
+            serverIdentityRef.current = identity;
+            identityRequestVersionRef.current += 1;
+        }
+        currentIdentityRef.current = currentIdentity;
+    }, [
+        currentIdentity,
+        identity,
+        identity.displayName,
+        identity.email,
+        identity.userId,
+    ]);
     const { agents, isHydrationReady } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
@@ -121,11 +216,102 @@ export function AppShell({ identity, children }: AppShellProps) {
 
     useEffect(() => {
         const supabase = createSupabaseBrowserClient();
+        let refreshTimer: ReturnType<typeof setTimeout> | undefined;
         const {
             data: { subscription },
-        } = supabase.auth.onAuthStateChange(() => closeOverlays());
+        } = supabase.auth.onAuthStateChange((event, session) => {
+            closeOverlays();
 
-        return () => subscription.unsubscribe();
+            const user =
+                event === "SIGNED_OUT" ? null : session?.user ?? null;
+            const nextUserId = user?.id ?? null;
+            const identityChanged =
+                nextUserId !== currentIdentityRef.current.userId;
+            if (!identityChanged && event !== "USER_UPDATED") return;
+
+            const requestVersion = ++identityRequestVersionRef.current;
+            const fallbackIdentity = user
+                ? getIdentityFromUser(user)
+                : getSignedOutIdentity();
+            const nextIdentity =
+                user &&
+                !identityChanged &&
+                event === "USER_UPDATED"
+                    ? {
+                          ...fallbackIdentity,
+                          displayName:
+                              currentIdentityRef.current.displayName,
+                      }
+                    : fallbackIdentity;
+
+            currentIdentityRef.current = nextIdentity;
+            setIdentityState((current) => ({
+                ...current,
+                currentIdentity: nextIdentity,
+            }));
+
+            if (refreshTimer) clearTimeout(refreshTimer);
+            if (!user) return;
+
+            const expectedUserId = user.id;
+            refreshTimer = setTimeout(() => {
+                void (async () => {
+                    const { data: profile, error } = await supabase
+                        .from("profiles")
+                        .select("display_name")
+                        .eq("id", expectedUserId)
+                        .maybeSingle()
+                        .overrideTypes<
+                            { display_name: string | null },
+                            { merge: false }
+                        >();
+
+                    if (error) {
+                        throw new Error(
+                            `Could not refresh your profile: ${error.message}`,
+                        );
+                    }
+                    if (
+                        requestVersion !==
+                            identityRequestVersionRef.current ||
+                        currentIdentityRef.current.userId !== expectedUserId
+                    ) {
+                        return;
+                    }
+
+                    const profileDisplayName =
+                        profile?.display_name?.trim();
+                    const refreshedIdentity = {
+                        ...fallbackIdentity,
+                        displayName:
+                            profileDisplayName ||
+                            fallbackIdentity.displayName,
+                    };
+                    currentIdentityRef.current = refreshedIdentity;
+                    setIdentityState((current) => ({
+                        ...current,
+                        currentIdentity: refreshedIdentity,
+                    }));
+                })().catch((error: unknown) => {
+                    if (
+                        requestVersion ===
+                            identityRequestVersionRef.current &&
+                        currentIdentityRef.current.userId === expectedUserId
+                    ) {
+                        console.error(
+                            "Unable to refresh the authenticated profile.",
+                            error,
+                        );
+                    }
+                });
+            }, 0);
+        });
+
+        return () => {
+            identityRequestVersionRef.current += 1;
+            if (refreshTimer) clearTimeout(refreshTimer);
+            subscription.unsubscribe();
+        };
     }, [closeOverlays]);
 
     useEffect(() => {
@@ -158,7 +344,14 @@ export function AppShell({ identity, children }: AppShellProps) {
     }, [accountOpen, mobileNavigationOpen, noticeOpen, searchOpen]);
 
     const setThemeMode = (nextTheme: ThemeMode) => {
-        window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+        fallbackThemeMode = nextTheme;
+        try {
+            window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+            themeStorageUnavailable = false;
+        } catch (error) {
+            themeStorageUnavailable = true;
+            console.error("Unable to persist the theme preference.", error);
+        }
         window.dispatchEvent(new Event("agentos-theme-change"));
     };
 
@@ -197,13 +390,23 @@ export function AppShell({ identity, children }: AppShellProps) {
         } else if (page === "Overview") {
             setSelectedPage(page);
             router.push("/dashboard");
+        } else if (page === "Templates") {
+            setSelectedPage(page);
+            router.push("/templates");
+        } else if (page === "Settings") {
+            setSelectedPage(page);
+            router.push("/settings");
         } else {
             setSelectedPage(page);
         }
     };
 
     const selectAccountItem = (page: string) => {
-        if (page !== "Log out") setSelectedPage(page);
+        if (page === "Settings" || page === "Personalization") {
+            navigateToPage("Settings");
+        } else if (page !== "Log out") {
+            setSelectedPage(page);
+        }
         setAccountOpen(null);
         setNoticeOpen(false);
     };
@@ -241,7 +444,7 @@ export function AppShell({ identity, children }: AppShellProps) {
         <AppSidebar
             activePage={activePage}
             agentCount={isHydrationReady ? agents.length : null}
-            identity={identity}
+            identity={currentIdentity}
             onNavigate={navigateToPage}
             onClose={
                 placement === "mobile"
@@ -264,7 +467,28 @@ export function AppShell({ identity, children }: AppShellProps) {
         <AppShellContext.Provider
             value={{
                 activePage,
-                displayName: identity.displayName,
+                userId: currentIdentity.userId,
+                displayName: currentIdentity.displayName,
+                email: currentIdentity.email,
+                themeMode,
+                setThemeMode,
+                updateDisplayName: (userId, displayName) => {
+                    if (currentIdentityRef.current.userId !== userId) return;
+                    identityRequestVersionRef.current += 1;
+                    const updatedIdentity = {
+                        ...currentIdentityRef.current,
+                        displayName,
+                    };
+                    currentIdentityRef.current = updatedIdentity;
+                    setIdentityState((current) =>
+                        current.currentIdentity.userId === userId
+                            ? {
+                                  ...current,
+                                  currentIdentity: updatedIdentity,
+                              }
+                            : current,
+                    );
+                },
                 navigate: navigateToPage,
             }}
         >
@@ -288,7 +512,7 @@ export function AppShell({ identity, children }: AppShellProps) {
                     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
                         <AppHeader
                             activePage={activePage}
-                            identity={identity}
+                            identity={currentIdentity}
                             mobileNavigationOpen={mobileNavigationOpen}
                             onOpenMobileNavigation={() =>
                                 setMobileNavigationOpen(true)
