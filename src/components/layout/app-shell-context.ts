@@ -6,11 +6,12 @@ export type ThemeMode = 'system' | 'light' | 'dark'
 
 type AppShellContextValue = {
   activePage: string
+  userId: string | null
   displayName: string
   email: string | null
   themeMode: ThemeMode
   setThemeMode: (themeMode: ThemeMode) => void
-  updateDisplayName: (displayName: string) => void
+  updateDisplayName: (userId: string, displayName: string) => void
   navigate: (page: string) => void
 }
 

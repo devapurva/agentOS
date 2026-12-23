@@ -1,6 +1,9 @@
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
-export async function saveDisplayName(displayName: string) {
+export async function saveDisplayName(
+    displayName: string,
+    expectedUserId: string,
+) {
     const trimmedDisplayName = displayName.trim();
     if (!trimmedDisplayName) {
         throw new Error("Enter a display name before saving.");
@@ -18,10 +21,13 @@ export async function saveDisplayName(displayName: string) {
     if (!user) {
         throw new Error("You must be signed in to update your profile.");
     }
+    if (user.id !== expectedUserId) {
+        throw new Error("Your session changed. Please reload the workspace.");
+    }
 
     const { error } = await supabase.from("profiles").upsert(
         {
-            id: user.id,
+            id: expectedUserId,
             display_name: trimmedDisplayName,
         },
         { onConflict: "id" },

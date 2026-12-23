@@ -59,7 +59,11 @@ async function DashboardRouteGuard({ children }: DashboardLayoutProps) {
         authDisplayName ||
         emailName ||
         "AgentOS user";
-    const identity = { displayName, email: user.email ?? null };
+    const identity = {
+        userId: user.id,
+        displayName,
+        email: user.email ?? null,
+    };
 
     return (
         <AgentsProvider>

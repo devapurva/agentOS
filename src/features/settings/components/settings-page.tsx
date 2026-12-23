@@ -1,51 +1,122 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import {
+    useLayoutEffect,
+    useRef,
+    useState,
+    type FormEvent,
+} from "react";
 import { useAppShell } from "@/components/layout/app-shell-context";
 import { saveDisplayName } from "@/features/settings/settings-repository";
 
 export function SettingsPage() {
     const {
+        userId,
         displayName,
         email,
         themeMode,
         setThemeMode,
         updateDisplayName,
     } = useAppShell();
-    const [editedDisplayName, setEditedDisplayName] = useState(displayName);
-    const [isSaving, setIsSaving] = useState(false);
-    const [errorMessage, setErrorMessage] = useState("");
-    const [successMessage, setSuccessMessage] = useState("");
+    const [formState, setFormState] = useState(() => ({
+        userId,
+        baselineDisplayName: displayName,
+        displayName,
+    }));
+    const [savingUserIds, setSavingUserIds] = useState<Set<string>>(
+        () => new Set(),
+    );
+    const [messages, setMessages] = useState({
+        userId,
+        error: "",
+        success: "",
+    });
+    const currentUserIdRef = useRef(userId);
+    const inFlightUserIdsRef = useRef(new Set<string>());
+    useLayoutEffect(() => {
+        currentUserIdRef.current = userId;
+    }, [userId]);
+
+    const formMatchesUser = formState.userId === userId;
+    const formIsDirty =
+        formMatchesUser &&
+        formState.displayName !== formState.baselineDisplayName;
+    const editedDisplayName = formIsDirty
+        ? formState.displayName
+        : displayName;
+    const isSaving = userId !== null && savingUserIds.has(userId);
+    const errorMessage = messages.userId === userId ? messages.error : "";
+    const successMessage = messages.userId === userId ? messages.success : "";
 
     const submit = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
-        if (isSaving) return;
-
-        const trimmedDisplayName = editedDisplayName.trim();
-        if (!trimmedDisplayName) {
-            setErrorMessage("Enter a display name before saving.");
-            setSuccessMessage("");
+        const submittedUserId = userId;
+        if (
+            !submittedUserId ||
+            inFlightUserIdsRef.current.has(submittedUserId)
+        ) {
+            if (!submittedUserId) {
+                setMessages({
+                    userId,
+                    error: "You must be signed in to update your profile.",
+                    success: "",
+                });
+            }
             return;
         }
 
-        setIsSaving(true);
-        setErrorMessage("");
-        setSuccessMessage("");
+        const trimmedDisplayName = editedDisplayName.trim();
+        if (!trimmedDisplayName) {
+            setMessages({
+                userId: submittedUserId,
+                error: "Enter a display name before saving.",
+                success: "",
+            });
+            return;
+        }
+
+        inFlightUserIdsRef.current.add(submittedUserId);
+        setSavingUserIds((current) => new Set(current).add(submittedUserId));
+        setMessages({ userId: submittedUserId, error: "", success: "" });
         try {
-            const savedDisplayName = await saveDisplayName(trimmedDisplayName);
-            setEditedDisplayName(savedDisplayName);
-            updateDisplayName(savedDisplayName);
-            setSuccessMessage("Your display name has been saved.");
-        } catch (error) {
-            setErrorMessage(
-                error instanceof TypeError
-                    ? "The profile service could not be reached. Check your connection and try again."
-                    : error instanceof Error
-                      ? error.message
-                      : "We couldn't save your display name. Please try again.",
+            const savedDisplayName = await saveDisplayName(
+                trimmedDisplayName,
+                submittedUserId,
             );
+            if (currentUserIdRef.current !== submittedUserId) return;
+
+            setFormState({
+                userId: submittedUserId,
+                baselineDisplayName: savedDisplayName,
+                displayName: savedDisplayName,
+            });
+            updateDisplayName(submittedUserId, savedDisplayName);
+            setMessages({
+                userId: submittedUserId,
+                error: "",
+                success: "Your display name has been saved.",
+            });
+        } catch (error) {
+            if (currentUserIdRef.current === submittedUserId) {
+                setMessages({
+                    userId: submittedUserId,
+                    error:
+                        error instanceof TypeError
+                            ? "The profile service could not be reached. Check your connection and try again."
+                            : error instanceof Error
+                              ? error.message
+                              : "We couldn't save your display name. Please try again.",
+                    success: "",
+                });
+            }
         } finally {
-            setIsSaving(false);
+            inFlightUserIdsRef.current.delete(submittedUserId);
+            setSavingUserIds((current) => {
+                if (!current.has(submittedUserId)) return current;
+                const next = new Set(current);
+                next.delete(submittedUserId);
+                return next;
+            });
         }
     };
 
@@ -100,9 +171,16 @@ export function SettingsPage() {
                             value={editedDisplayName}
                             disabled={isSaving}
                             onChange={(event) => {
-                                setEditedDisplayName(event.target.value);
-                                setErrorMessage("");
-                                setSuccessMessage("");
+                                setFormState({
+                                    userId,
+                                    baselineDisplayName: displayName,
+                                    displayName: event.target.value,
+                                });
+                                setMessages({
+                                    userId,
+                                    error: "",
+                                    success: "",
+                                });
                             }}
                             aria-invalid={Boolean(errorMessage)}
                             className="h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none transition focus:border-ring focus:ring-2 focus:ring-ring/20"
@@ -147,6 +225,7 @@ export function SettingsPage() {
                         type="submit"
                         disabled={
                             isSaving ||
+                            !userId ||
                             editedDisplayName.trim() === displayName
                         }
                         className="inline-flex h-10 items-center justify-center rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"

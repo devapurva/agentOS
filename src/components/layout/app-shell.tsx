@@ -3,6 +3,8 @@
 import {
     useCallback,
     useEffect,
+    useLayoutEffect,
+    useRef,
     useState,
     useSyncExternalStore,
     Suspense,
@@ -20,6 +22,7 @@ import {
 import { useAgents } from "@/features/agents/agents-context";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { AccountIdentity } from "@/types/auth";
+import type { User } from "@supabase/supabase-js";
 
 const THEME_STORAGE_KEY = "agentos-theme";
 let fallbackThemeMode: ThemeMode = "system";
@@ -29,6 +32,51 @@ type AppShellProps = {
     identity: AccountIdentity;
     children: ReactNode;
 };
+
+type IdentityState = {
+    serverIdentity: AccountIdentity;
+    currentIdentity: AccountIdentity;
+};
+
+function areIdentitiesEqual(
+    first: AccountIdentity,
+    second: AccountIdentity,
+) {
+    return (
+        first.userId === second.userId &&
+        first.displayName === second.displayName &&
+        first.email === second.email
+    );
+}
+
+function getIdentityFromUser(user: User): AccountIdentity {
+    const metadataDisplayName = user.user_metadata?.display_name;
+    const emailName = user.email
+        ?.split("@", 1)[0]
+        .split("+", 1)[0]
+        .replace(/[._-]+/g, " ")
+        .trim()
+        .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+
+    return {
+        userId: user.id,
+        displayName:
+            (typeof metadataDisplayName === "string"
+                ? metadataDisplayName.trim()
+                : "") ||
+            emailName ||
+            "AgentOS user",
+        email: user.email ?? null,
+    };
+}
+
+function getSignedOutIdentity(): AccountIdentity {
+    return {
+        userId: null,
+        displayName: "AgentOS user",
+        email: null,
+    };
+}
 
 function getStoredTheme(): ThemeMode {
     if (themeStorageUnavailable) return fallbackThemeMode;
@@ -107,7 +155,34 @@ function RoutePageSync({
 
 export function AppShell({ identity, children }: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
-    const [currentIdentity, setCurrentIdentity] = useState(identity);
+    const [identityState, setIdentityState] = useState<IdentityState>(() => ({
+        serverIdentity: identity,
+        currentIdentity: identity,
+    }));
+    let currentIdentity = identityState.currentIdentity;
+    if (!areIdentitiesEqual(identityState.serverIdentity, identity)) {
+        currentIdentity = identity;
+        setIdentityState({
+            serverIdentity: identity,
+            currentIdentity: identity,
+        });
+    }
+    const currentIdentityRef = useRef(currentIdentity);
+    const serverIdentityRef = useRef(identity);
+    const identityRequestVersionRef = useRef(0);
+    useLayoutEffect(() => {
+        if (!areIdentitiesEqual(serverIdentityRef.current, identity)) {
+            serverIdentityRef.current = identity;
+            identityRequestVersionRef.current += 1;
+        }
+        currentIdentityRef.current = currentIdentity;
+    }, [
+        currentIdentity,
+        identity,
+        identity.displayName,
+        identity.email,
+        identity.userId,
+    ]);
     const { agents, isHydrationReady } = useAgents();
     const router = useRouter();
     const activePage = selectedPage;
@@ -141,11 +216,102 @@ export function AppShell({ identity, children }: AppShellProps) {
 
     useEffect(() => {
         const supabase = createSupabaseBrowserClient();
+        let refreshTimer: ReturnType<typeof setTimeout> | undefined;
         const {
             data: { subscription },
-        } = supabase.auth.onAuthStateChange(() => closeOverlays());
+        } = supabase.auth.onAuthStateChange((event, session) => {
+            closeOverlays();
 
-        return () => subscription.unsubscribe();
+            const user =
+                event === "SIGNED_OUT" ? null : session?.user ?? null;
+            const nextUserId = user?.id ?? null;
+            const identityChanged =
+                nextUserId !== currentIdentityRef.current.userId;
+            if (!identityChanged && event !== "USER_UPDATED") return;
+
+            const requestVersion = ++identityRequestVersionRef.current;
+            const fallbackIdentity = user
+                ? getIdentityFromUser(user)
+                : getSignedOutIdentity();
+            const nextIdentity =
+                user &&
+                !identityChanged &&
+                event === "USER_UPDATED"
+                    ? {
+                          ...fallbackIdentity,
+                          displayName:
+                              currentIdentityRef.current.displayName,
+                      }
+                    : fallbackIdentity;
+
+            currentIdentityRef.current = nextIdentity;
+            setIdentityState((current) => ({
+                ...current,
+                currentIdentity: nextIdentity,
+            }));
+
+            if (refreshTimer) clearTimeout(refreshTimer);
+            if (!user) return;
+
+            const expectedUserId = user.id;
+            refreshTimer = setTimeout(() => {
+                void (async () => {
+                    const { data: profile, error } = await supabase
+                        .from("profiles")
+                        .select("display_name")
+                        .eq("id", expectedUserId)
+                        .maybeSingle()
+                        .overrideTypes<
+                            { display_name: string | null },
+                            { merge: false }
+                        >();
+
+                    if (error) {
+                        throw new Error(
+                            `Could not refresh your profile: ${error.message}`,
+                        );
+                    }
+                    if (
+                        requestVersion !==
+                            identityRequestVersionRef.current ||
+                        currentIdentityRef.current.userId !== expectedUserId
+                    ) {
+                        return;
+                    }
+
+                    const profileDisplayName =
+                        profile?.display_name?.trim();
+                    const refreshedIdentity = {
+                        ...fallbackIdentity,
+                        displayName:
+                            profileDisplayName ||
+                            fallbackIdentity.displayName,
+                    };
+                    currentIdentityRef.current = refreshedIdentity;
+                    setIdentityState((current) => ({
+                        ...current,
+                        currentIdentity: refreshedIdentity,
+                    }));
+                })().catch((error: unknown) => {
+                    if (
+                        requestVersion ===
+                            identityRequestVersionRef.current &&
+                        currentIdentityRef.current.userId === expectedUserId
+                    ) {
+                        console.error(
+                            "Unable to refresh the authenticated profile.",
+                            error,
+                        );
+                    }
+                });
+            }, 0);
+        });
+
+        return () => {
+            identityRequestVersionRef.current += 1;
+            if (refreshTimer) clearTimeout(refreshTimer);
+            subscription.unsubscribe();
+        };
     }, [closeOverlays]);
 
     useEffect(() => {
@@ -301,15 +467,28 @@ export function AppShell({ identity, children }: AppShellProps) {
         <AppShellContext.Provider
             value={{
                 activePage,
+                userId: currentIdentity.userId,
                 displayName: currentIdentity.displayName,
                 email: currentIdentity.email,
                 themeMode,
                 setThemeMode,
-                updateDisplayName: (displayName) =>
-                    setCurrentIdentity((current) => ({
-                        ...current,
+                updateDisplayName: (userId, displayName) => {
+                    if (currentIdentityRef.current.userId !== userId) return;
+                    identityRequestVersionRef.current += 1;
+                    const updatedIdentity = {
+                        ...currentIdentityRef.current,
                         displayName,
-                    })),
+                    };
+                    currentIdentityRef.current = updatedIdentity;
+                    setIdentityState((current) =>
+                        current.currentIdentity.userId === userId
+                            ? {
+                                  ...current,
+                                  currentIdentity: updatedIdentity,
+                              }
+                            : current,
+                    );
+                },
                 navigate: navigateToPage,
             }}
         >
