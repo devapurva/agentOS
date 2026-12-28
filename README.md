@@ -1,6 +1,6 @@
 # AgentOS — AI Agent Operations Studio
 
-AgentOS is a SaaS platform for creating and configuring AI agents, with execution and monitoring integrations planned. Email/password authentication and Supabase-backed agent CRUD are implemented.
+AgentOS is a SaaS platform for creating, configuring, and running AI agents. Playground conversations are session-local; persisted execution history and monitoring remain planned. Email/password authentication and Supabase-backed agent CRUD are implemented.
 
 ## Product objectives
 
@@ -59,7 +59,7 @@ The clients report a clear error if either variable is missing. No service-role 
 
 ### AI provider integration
 
-The authenticated `POST /api/ai/respond` endpoint accepts a JSON body containing a `prompt` string (up to 4,000 characters) and returns either `{ "data": { "response": "...", "provider": "mock" }, "error": null }` or a sanitized error object. Configure these server-only variables in `.env.local`:
+The authenticated `POST /api/ai/respond` endpoint accepts a `prompt` string (up to 4,000 characters) and, for an agent run, its saved `agentId` plus optional conversation messages. The server loads the selected user's saved provider, model, instructions, temperature, output-token limit, and structured-response setting; browser-supplied model names, instructions, and secrets are not accepted. The response remains `{ "data": { "response": "...", "provider": "mock" }, "error": null }` or a sanitized error object. Configure these server-only variables in `.env.local`:
 
 ```text
 AI_PROVIDER=gemini
@@ -67,7 +67,7 @@ GEMINI_API_KEY
 GEMINI_MODEL=gemini-3.8-flash
 ```
 
-Set `AI_PROVIDER=mock` to use the deterministic local provider. If `AI_PROVIDER` is unset, or Gemini is selected without a key, the endpoint uses mock mode. Gemini API failures are reported as sanitized errors and do not switch providers. Never prefix the Gemini key with `NEXT_PUBLIC_` or expose it to client code.
+Set `AI_PROVIDER=mock` to use the deterministic local provider. If `AI_PROVIDER` is unset, the endpoint uses mock mode. When Gemini is selected, a missing key or provider failure is reported as a sanitized error and does not switch providers. Gemini agent runs map the saved Google model choice to its supported Gemini model ID; other saved providers are available with the mock provider only. Never prefix the Gemini key with `NEXT_PUBLIC_` or expose it to client code.
 
 ### Configure Supabase Auth redirects
 
@@ -127,7 +127,7 @@ Authentication uses Supabase email/password sessions. The browser repository ver
 
 The Agents workspace is available at `/agents`, with detail pages at `/agents/[id]`. Search and status filters run locally against the authenticated user's successfully loaded Supabase agent collection. Creation, editing, duplication, deletion, and Active/Inactive status changes persist through the shared Agents provider and the `public.agents` repository.
 
-The Supabase agent collection starts empty: existing browser-local agent data is not read, imported, or deleted. That unused local data remains untouched. Theme preference storage remains separate in browser `localStorage`. Agent records are owned by their authenticated Supabase user, and the existing RLS policies enforce user isolation. Agent status is configuration only and does not start or stop an execution process; execution and AI provider integrations are not connected.
+The Supabase agent collection starts empty: existing browser-local agent data is not read, imported, or deleted. That unused local data remains untouched. Theme preference storage remains separate in browser `localStorage`. Agent records are owned by their authenticated Supabase user, and the existing RLS policies enforce user isolation. Agent status is configuration only and does not start or stop an execution process. The Playground runs an agent using its saved configuration with the mock provider or supported Gemini models; conversations and executions are not persisted.
 
 ## Architecture
 

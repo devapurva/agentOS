@@ -9,10 +9,12 @@ import {
     Lightbulb,
 } from "lucide-react";
 import {
+    agentModelOptions,
     type Agent,
     type AgentInput,
     type AgentCategory,
     type AgentIconId,
+    type AgentProvider,
     type AgentResponseStyle,
 } from "@/features/agents/agents-data";
 import { getAgentIcon } from "@/features/agents/agent-icons";
@@ -26,12 +28,6 @@ const categories: AgentCategory[] = [
     "Development",
     "Analysis",
 ];
-
-const modelOptions = {
-    Anthropic: ["Claude 3.7 Sonnet", "Claude 3.5 Haiku"],
-    OpenAI: ["GPT-4.1", "GPT-4.1 mini"],
-    Google: ["Gemini 2.5 Pro", "Gemini 2.0 Flash"],
-} as const;
 
 const avatarOptions = [
     { label: "Bot", iconId: "bot" },
@@ -72,7 +68,7 @@ const labelClass = "text-[13px] font-medium text-foreground";
 const helpClass = "text-xs leading-relaxed text-muted-foreground";
 const validationErrorClass = "text-xs leading-relaxed text-destructive";
 
-type Provider = keyof typeof modelOptions;
+type Provider = AgentProvider;
 type CapabilityKey =
     | "structuredResponses"
     | "webResearch"
@@ -97,7 +93,7 @@ function isAgentCategory(value: string): value is AgentCategory {
 }
 
 function isProvider(value: string): value is Provider {
-    return Object.keys(modelOptions).some((provider) => provider === value);
+    return Object.keys(agentModelOptions).some((provider) => provider === value);
 }
 
 function getErrorMessage(error: unknown) {
@@ -194,17 +190,17 @@ export function AgentFormPage({
     const [model, setModel] = useState<string>(
         template &&
             template.provider === initialProvider &&
-            modelOptions[initialProvider].some(
+            agentModelOptions[initialProvider].some(
                 (option) => option === template.model,
             )
             ? template.model
             : agent &&
                 agent.provider === initialProvider &&
-                modelOptions[initialProvider].some(
+                agentModelOptions[initialProvider].some(
                     (option) => option === agent.model,
                 )
               ? agent.model
-              : modelOptions[initialProvider][0],
+              : agentModelOptions[initialProvider][0],
     );
     const [temperature, setTemperature] = useState(
         template?.configuration.temperature ??
@@ -268,7 +264,7 @@ export function AgentFormPage({
 
     const updateProvider = (nextProvider: Provider) => {
         setProvider(nextProvider);
-        setModel(modelOptions[nextProvider][0]);
+        setModel(agentModelOptions[nextProvider][0]);
     };
 
     const updateCapability = (key: CapabilityKey, value: boolean) => {
@@ -708,7 +704,7 @@ export function AgentFormPage({
                                         }}
                                         className={`${fieldClass} ${standardFieldStateClass} appearance-none pr-9`}
                                     >
-                                        {Object.keys(modelOptions).map(
+                                        {Object.keys(agentModelOptions).map(
                                             (option) => (
                                                 <option key={option}>
                                                     {option}
@@ -722,7 +718,8 @@ export function AgentFormPage({
                                     />
                                 </div>
                                 <p className={helpClass}>
-                                    Mock options only. No provider connection.
+                                    Saved provider and model choices are used
+                                    by compatible Playground runs.
                                 </p>
                             </div>
                             <div className="flex min-w-0 flex-col gap-2">
@@ -738,7 +735,7 @@ export function AgentFormPage({
                                         }
                                         className={`${fieldClass} ${standardFieldStateClass} appearance-none pr-9`}
                                     >
-                                        {modelOptions[provider].map(
+                                        {agentModelOptions[provider].map(
                                             (option) => (
                                                 <option key={option}>
                                                     {option}
@@ -1036,8 +1033,8 @@ export function AgentFormPage({
                             Saved configuration
                         </p>
                         <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                            Agent settings are saved to Supabase. Model
-                            execution is not connected.
+                            Agent settings are saved to Supabase and used by
+                            Playground runs. Runs are not persisted.
                         </p>
                     </div>
                 </aside>

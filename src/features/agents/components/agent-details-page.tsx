@@ -11,6 +11,7 @@ import {
     Check,
     ChevronRight,
     Clock3,
+    Play,
     Workflow,
     X,
 } from "lucide-react";
@@ -224,6 +225,13 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                         onAction={handleAction}
                     />
                     <Link
+                        href={`/agents/${agent.id}/playground`}
+                        className="hidden h-9 w-fit shrink-0 items-center gap-2 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition hover:opacity-90 sm:mt-1 sm:inline-flex"
+                    >
+                        <Play className="size-3.5" aria-hidden="true" />
+                        Playground
+                    </Link>
+                    <Link
                         href={editHref}
                         className="hidden h-9 w-fit shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium transition hover:bg-accent sm:mt-1 sm:inline-flex"
                     >
@@ -308,13 +316,22 @@ export function AgentDetailsPage({ agentId }: AgentDetailsPageProps) {
                     paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom))",
                 }}
             >
-                <Link
-                    href={editHref}
-                    className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-lg border border-border bg-card px-4 text-sm font-medium transition hover:bg-accent"
-                >
-                    Edit agent
-                    <ArrowUpRight className="size-4" aria-hidden="true" />
-                </Link>
+                <div className="flex gap-2">
+                    <Link
+                        href={`/agents/${agent.id}/playground`}
+                        className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition hover:opacity-90"
+                    >
+                        <Play className="size-4" aria-hidden="true" />
+                        Playground
+                    </Link>
+                    <Link
+                        href={editHref}
+                        className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 text-sm font-medium transition hover:bg-accent"
+                    >
+                        Edit agent
+                        <ArrowUpRight className="size-4" aria-hidden="true" />
+                    </Link>
+                </div>
             </div>
             {agentToDelete && (
                 <DeleteAgentDialog

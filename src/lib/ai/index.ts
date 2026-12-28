@@ -13,7 +13,7 @@ export function getAIProvider() {
 
     if (configuredProvider === "gemini") {
         const apiKey = process.env.GEMINI_API_KEY;
-        if (!apiKey?.trim()) return new MockAIProvider();
+        if (!apiKey?.trim()) throw new AIProviderError("configuration");
 
         return new GeminiAIProvider(apiKey.trim());
     }
