@@ -29,6 +29,7 @@ const MAX_CONTEXT_MESSAGES = 12;
 type ConversationMessage = AIConversationMessage & {
     id: string;
     provider?: string;
+    executionId?: string;
 };
 
 type ConversationState = {
@@ -40,11 +41,28 @@ type APIResponse = {
     data?: {
         response?: unknown;
         provider?: unknown;
+        executionId?: unknown;
+        historySaved?: unknown;
+        historyWarning?: unknown;
     } | null;
     error?: {
         message?: unknown;
+        historySaved?: unknown;
     } | null;
 };
+
+const FAILED_RUN_HISTORY_WARNING =
+    "The run failed, and this failed run could not be saved to execution history.";
+
+class RunRequestError extends Error {
+    constructor(
+        message: string,
+        readonly historyNotSaved: boolean,
+    ) {
+        super(message);
+        this.name = "RunRequestError";
+    }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null;
@@ -60,6 +78,14 @@ function getErrorMessage(payload: unknown) {
     }
 
     return "The AI provider could not complete this request. Please try again.";
+}
+
+function isHistoryNotSaved(payload: unknown) {
+    return (
+        isRecord(payload) &&
+        isRecord(payload.error) &&
+        payload.error.historySaved === false
+    );
 }
 
 function getResponse(payload: unknown) {
@@ -80,6 +106,15 @@ function getResponse(payload: unknown) {
             typeof payload.data.provider === "string"
                 ? payload.data.provider
                 : undefined,
+        executionId:
+            typeof payload.data.executionId === "string"
+                ? payload.data.executionId
+                : undefined,
+        historyWarning:
+            typeof payload.data.historyWarning === "string" &&
+            payload.data.historyWarning.trim()
+                ? payload.data.historyWarning
+                : undefined,
     };
 }
 
@@ -91,6 +126,7 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
     });
     const [prompt, setPrompt] = useState("");
     const [errorMessage, setErrorMessage] = useState("");
+    const [historyNotice, setHistoryNotice] = useState("");
     const [isRunning, setIsRunning] = useState(false);
     const requestRef = useRef<AbortController | null>(null);
     const messageSequenceRef = useRef(0);
@@ -171,6 +207,7 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
         requestRef.current = controller;
         setIsRunning(true);
         setErrorMessage("");
+        setHistoryNotice("");
         setPrompt("");
 
         const userMessage: ConversationMessage = {
@@ -204,7 +241,10 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
             }
 
             if (!response.ok) {
-                throw new Error(getErrorMessage(payload));
+                throw new RunRequestError(
+                    getErrorMessage(payload),
+                    isHistoryNotSaved(payload),
+                );
             }
 
             const result = getResponse(payload);
@@ -221,13 +261,22 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
                                   role: "assistant",
                                   content: result.response,
                                   provider: result.provider,
+                                  executionId: result.executionId,
                               },
                           ],
                       }
                     : current,
             );
+            setHistoryNotice(result.historyWarning ?? "");
         } catch (error) {
             if (controller.signal.aborted) return;
+            if (
+                error instanceof RunRequestError &&
+                error.historyNotSaved &&
+                requestRef.current === controller
+            ) {
+                setHistoryNotice(FAILED_RUN_HISTORY_WARNING);
+            }
             setErrorMessage(
                 error instanceof TypeError
                     ? "The AI service could not be reached. Check your connection and try again."
@@ -247,6 +296,7 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
         if (isRunning) return;
         setConversation({ agentId, messages: [] });
         setErrorMessage("");
+        setHistoryNotice("");
     };
 
     return (
@@ -444,6 +494,26 @@ export function AgentPlaygroundPage({ agentId }: { agentId: string }) {
                             </p>
                             <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                                 {errorMessage}
+                            </p>
+                        </div>
+                    </div>
+                )}
+
+                {historyNotice && (
+                    <div
+                        role="status"
+                        className="mx-4 mb-4 flex items-start gap-2.5 rounded-lg border border-border bg-muted/40 px-3.5 py-3 sm:mx-5"
+                    >
+                        <CircleAlert
+                            className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                        />
+                        <div>
+                            <p className="text-xs font-semibold text-foreground">
+                                Execution history not saved
+                            </p>
+                            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                                {historyNotice}
                             </p>
                         </div>
                     </div>

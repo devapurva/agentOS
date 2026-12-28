@@ -7,7 +7,19 @@ import {
     type AgentConfiguration,
     type AgentResponseStyle,
 } from "@/features/agents/agents-data";
-import type { AIConversationMessage } from "@/lib/ai/types";
+import {
+    deriveTaskDescription,
+    type ExecutionUpdate,
+} from "@/features/executions/executions-data";
+import {
+    createExecution,
+    updateExecution,
+    type ExecutionsSupabaseClient,
+} from "@/features/executions/executions-repository";
+import type {
+    AIConversationMessage,
+    AIProviderResult,
+} from "@/lib/ai/types";
 
 const MAX_PROMPT_LENGTH = 4_000;
 const MAX_SYSTEM_INSTRUCTIONS_LENGTH = 8_000;
@@ -26,15 +38,87 @@ type SavedAgent = {
     configuration: unknown;
 };
 
+type ErrorDescriptor = {
+    status: number;
+    code: string;
+    message: string;
+};
+
+type ActiveExecution = {
+    id: string;
+    startedAtMs: number;
+    startedPerf: number;
+};
+
 function errorResponse(
     status: number,
     code: string,
     message: string,
+    execution?: { executionId: string; historySaved: boolean },
 ) {
     return NextResponse.json(
-        { data: null, error: { code, message } },
+        { data: null, error: { code, message, ...execution } },
         { status },
     );
+}
+
+/**
+ * Writes the terminal state of an execution. Duration comes from the
+ * monotonic clock; completed_at is derived from started_at plus that
+ * duration so the database timestamp check can never fail on clock skew.
+ * Returns false instead of throwing so callers can report the problem.
+ */
+async function finalizeExecution(
+    supabase: ExecutionsSupabaseClient,
+    userId: string,
+    execution: ActiveExecution,
+    update: Pick<ExecutionUpdate, "status" | "output" | "errorMessage" | "usage">,
+) {
+    const durationMs = Math.max(
+        0,
+        Math.round(performance.now() - execution.startedPerf),
+    );
+
+    try {
+        await updateExecution(supabase, execution.id, userId, {
+            ...update,
+            completedAt: new Date(
+                execution.startedAtMs + durationMs,
+            ).toISOString(),
+            durationMs,
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function failedResponse(
+    supabase: ExecutionsSupabaseClient,
+    userId: string,
+    execution: ActiveExecution | null,
+    failure: ErrorDescriptor,
+) {
+    if (!execution) {
+        return errorResponse(failure.status, failure.code, failure.message);
+    }
+
+    // The message is one of this route's fixed, user-safe strings; raw SDK
+    // errors are never persisted.
+    const historySaved = await finalizeExecution(
+        supabase,
+        userId,
+        execution,
+        {
+            status: "failed",
+            errorMessage: `${failure.code}: ${failure.message}`,
+        },
+    );
+
+    return errorResponse(failure.status, failure.code, failure.message, {
+        executionId: execution.id,
+        historySaved,
+    });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -155,41 +239,43 @@ function getSystemInstruction(configuration: AgentConfiguration) {
     return `${configuration.systemInstructions.trim()}\n\n${responseStyleInstruction}`;
 }
 
-function getProviderErrorResponse(error: unknown) {
+function describeProviderError(error: unknown): ErrorDescriptor {
     if (!(error instanceof AIProviderError)) {
-        return errorResponse(
-            502,
-            "AI_PROVIDER_UNAVAILABLE",
-            "The AI provider is temporarily unavailable.",
-        );
+        return {
+            status: 502,
+            code: "AI_PROVIDER_UNAVAILABLE",
+            message: "The AI provider is temporarily unavailable.",
+        };
     }
 
     switch (error.kind) {
         case "configuration":
-            return errorResponse(
-                502,
-                "AI_PROVIDER_CONFIGURATION",
-                "The AI provider is not configured correctly.",
-            );
+            return {
+                status: 502,
+                code: "AI_PROVIDER_CONFIGURATION",
+                message: "The AI provider is not configured correctly.",
+            };
         case "empty_response":
         case "unavailable":
-            return errorResponse(
-                502,
-                "AI_PROVIDER_UNAVAILABLE",
-                "The AI provider is temporarily unavailable.",
-            );
+            return {
+                status: 502,
+                code: "AI_PROVIDER_UNAVAILABLE",
+                message: "The AI provider is temporarily unavailable.",
+            };
         case "rate_limit":
-            return errorResponse(
-                429,
-                "AI_PROVIDER_RATE_LIMITED",
-                "The AI provider is receiving too many requests. Please try again later.",
-            );
+            return {
+                status: 429,
+                code: "AI_PROVIDER_RATE_LIMITED",
+                message:
+                    "The AI provider is receiving too many requests. Please try again later.",
+            };
         case "timeout":
-            return errorResponse(
-                504,
-                "AI_PROVIDER_TIMEOUT",
-                "The AI provider did not respond in time. Please try again.",
-            );
+            return {
+                status: 504,
+                code: "AI_PROVIDER_TIMEOUT",
+                message:
+                    "The AI provider did not respond in time. Please try again.",
+            };
     }
 }
 
@@ -284,8 +370,10 @@ export async function POST(request: NextRequest) {
         );
     }
 
+    const userId = authResult.data.user.id;
     let savedAgent: SavedAgent | null = null;
     let agentConfiguration: AgentConfiguration | undefined;
+    let execution: ActiveExecution | null = null;
     if (body.agentId) {
         let agentResult;
         try {
@@ -293,7 +381,7 @@ export async function POST(request: NextRequest) {
                 .from("agents")
                 .select("provider,model,configuration")
                 .eq("id", body.agentId)
-                .eq("user_id", authResult.data.user.id)
+                .eq("user_id", userId)
                 .maybeSingle()
                 .overrideTypes<SavedAgent | null, { merge: false }>();
         } catch {
@@ -319,21 +407,47 @@ export async function POST(request: NextRequest) {
             );
         }
         savedAgent = agentResult.data;
+
+        // The agent is resolved and owned by this user, so from here on the
+        // run is recorded. If the record cannot be created, the provider is
+        // never called.
+        const startedAtMs = Date.now();
+        const startedPerf = performance.now();
+        try {
+            const created = await createExecution(supabase, {
+                agentId: body.agentId,
+                userId,
+                taskDescription: deriveTaskDescription(body.prompt),
+                input: body.prompt,
+                status: "running",
+                startedAt: new Date(startedAtMs).toISOString(),
+            });
+            execution = { id: created.id, startedAtMs, startedPerf };
+        } catch {
+            return errorResponse(
+                503,
+                "EXECUTION_HISTORY_UNAVAILABLE",
+                "Execution history could not be saved, so the agent was not run. Please try again.",
+            );
+        }
+
         if (
             !isSupportedAgentModel(savedAgent.provider, savedAgent.model)
         ) {
-            return errorResponse(
-                422,
-                "UNSUPPORTED_AGENT_MODEL",
-                "This agent's saved provider or model is not supported.",
-            );
+            return failedResponse(supabase, userId, execution, {
+                status: 422,
+                code: "UNSUPPORTED_AGENT_MODEL",
+                message:
+                    "This agent's saved provider or model is not supported.",
+            });
         }
         if (!isAgentConfiguration(savedAgent.configuration)) {
-            return errorResponse(
-                422,
-                "INVALID_AGENT_CONFIGURATION",
-                "This agent needs valid saved instructions and generation settings before it can run.",
-            );
+            return failedResponse(supabase, userId, execution, {
+                status: 422,
+                code: "INVALID_AGENT_CONFIGURATION",
+                message:
+                    "This agent needs valid saved instructions and generation settings before it can run.",
+            });
         }
         agentConfiguration = savedAgent.configuration;
     } else if (body.messages !== undefined) {
@@ -344,21 +458,25 @@ export async function POST(request: NextRequest) {
         );
     }
 
+    let result: AIProviderResult;
+    let providerName: string;
     try {
         const provider = getAIProvider();
+        providerName = provider.name;
         const configuration = agentConfiguration;
         const model =
             provider.name === "gemini" && savedAgent
                 ? getGeminiModel(savedAgent.provider, savedAgent.model)
                 : undefined;
         if (provider.name === "gemini" && savedAgent && !model) {
-            return errorResponse(
-                422,
-                "UNSUPPORTED_AGENT_MODEL",
-                "The selected agent model is not supported by the configured AI provider.",
-            );
+            return await failedResponse(supabase, userId, execution, {
+                status: 422,
+                code: "UNSUPPORTED_AGENT_MODEL",
+                message:
+                    "The selected agent model is not supported by the configured AI provider.",
+            });
         }
-        const response = await provider.generateResponse(body.prompt, {
+        result = await provider.generateResponse(body.prompt, {
             ...(model ? { model } : {}),
             ...(configuration
                 ? {
@@ -373,11 +491,41 @@ export async function POST(request: NextRequest) {
                   }
                 : {}),
         });
-        return NextResponse.json({
-            data: { response, provider: provider.name },
-            error: null,
-        });
     } catch (error) {
-        return getProviderErrorResponse(error);
+        return failedResponse(
+            supabase,
+            userId,
+            execution,
+            describeProviderError(error),
+        );
     }
+
+    // Requests without an agent ID have no owning agent, so they cannot be
+    // stored in public.executions and are intentionally not recorded.
+    let historySaved = false;
+    let historyWarning: string | undefined;
+    if (execution) {
+        historySaved = await finalizeExecution(supabase, userId, execution, {
+            status: "succeeded",
+            output: result.text,
+            usage: result.usage ?? null,
+        });
+        if (!historySaved) {
+            historyWarning =
+                "The response was generated, but this run could not be saved to execution history.";
+        }
+    }
+
+    return NextResponse.json({
+        data: {
+            response: result.text,
+            provider: providerName,
+            // A row whose final update failed is still "running", so it is
+            // not exposed as a usable execution ID.
+            executionId: execution && historySaved ? execution.id : null,
+            historySaved,
+            ...(historyWarning ? { historyWarning } : {}),
+        },
+        error: null,
+    });
 }

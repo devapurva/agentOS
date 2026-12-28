@@ -2,7 +2,12 @@ import "server-only";
 
 import { ApiError, GoogleGenAI } from "@google/genai";
 import { AIProviderError } from "@/lib/ai/errors";
-import type { AIProvider, AIProviderOptions } from "@/lib/ai/types";
+import type {
+    AIProvider,
+    AIProviderOptions,
+    AIProviderResult,
+    AIUsage,
+} from "@/lib/ai/types";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_MODEL = "gemini-3.8-flash";
@@ -36,6 +41,36 @@ function getProviderError(error: unknown) {
     return new AIProviderError("unavailable");
 }
 
+function toTokenCount(value: number | undefined) {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0
+        ? value
+        : null;
+}
+
+function getUsage(
+    metadata:
+        | {
+              promptTokenCount?: number;
+              candidatesTokenCount?: number;
+              totalTokenCount?: number;
+          }
+        | undefined,
+): AIUsage | null {
+    if (!metadata) return null;
+
+    const usage = {
+        inputTokens: toTokenCount(metadata.promptTokenCount),
+        outputTokens: toTokenCount(metadata.candidatesTokenCount),
+        totalTokens: toTokenCount(metadata.totalTokenCount),
+    };
+
+    return usage.inputTokens === null &&
+        usage.outputTokens === null &&
+        usage.totalTokens === null
+        ? null
+        : usage;
+}
+
 export class GeminiAIProvider implements AIProvider {
     readonly name = "gemini" as const;
     private readonly client: GoogleGenAI;
@@ -55,7 +90,7 @@ export class GeminiAIProvider implements AIProvider {
     async generateResponse(
         prompt: string,
         options?: AIProviderOptions,
-    ) {
+    ): Promise<AIProviderResult> {
         try {
             const contents = options?.messages?.length
                 ? [
@@ -86,7 +121,7 @@ export class GeminiAIProvider implements AIProvider {
 
             if (!text) throw new AIProviderError("empty_response");
 
-            return text;
+            return { text, usage: getUsage(response.usageMetadata) };
         } catch (error) {
             if (error instanceof AIProviderError) throw error;
             throw getProviderError(error);
