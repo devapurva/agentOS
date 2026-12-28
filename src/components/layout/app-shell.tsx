@@ -139,6 +139,8 @@ function RoutePageSync({
             onNavigate("Agents");
         } else if (pathname === "/dashboard") {
             onNavigate("Overview");
+        } else if (pathname.startsWith("/executions")) {
+            onNavigate("Executions");
         } else if (pathname === "/templates") {
             onNavigate("Templates");
         } else if (pathname === "/settings") {
@@ -390,6 +392,9 @@ export function AppShell({ identity, children }: AppShellProps) {
         } else if (page === "Overview") {
             setSelectedPage(page);
             router.push("/dashboard");
+        } else if (page === "Executions") {
+            setSelectedPage(page);
+            router.push("/executions");
         } else if (page === "Templates") {
             setSelectedPage(page);
             router.push("/templates");
