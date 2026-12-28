@@ -28,6 +28,14 @@ export type AgentCategory =
 
 export type AgentResponseStyle = "Concise" | "Balanced" | "Detailed";
 
+export const agentModelOptions = {
+    Anthropic: ["Claude 3.7 Sonnet", "Claude 3.5 Haiku"],
+    OpenAI: ["GPT-4.1", "GPT-4.1 mini"],
+    Google: ["Gemini 2.5 Pro", "Gemini 2.0 Flash"],
+} as const;
+
+export type AgentProvider = keyof typeof agentModelOptions;
+
 export type AgentConfiguration = {
     category: AgentCategory;
     systemInstructions: string;

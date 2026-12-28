@@ -2,7 +2,7 @@ import "server-only";
 
 import { ApiError, GoogleGenAI } from "@google/genai";
 import { AIProviderError } from "@/lib/ai/errors";
-import type { AIProvider } from "@/lib/ai/types";
+import type { AIProvider, AIProviderOptions } from "@/lib/ai/types";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_MODEL = "gemini-3.8-flash";
@@ -52,14 +52,30 @@ export class GeminiAIProvider implements AIProvider {
         this.model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
     }
 
-    async generateResponse(prompt: string) {
+    async generateResponse(
+        prompt: string,
+        options?: AIProviderOptions,
+    ) {
         try {
+            const contents = options?.messages?.length
+                ? [
+                      ...options.messages.map((message) => ({
+                          role: message.role === "assistant" ? "model" : "user",
+                          parts: [{ text: message.content }],
+                      })),
+                      { role: "user", parts: [{ text: prompt }] },
+                  ]
+                : prompt;
             const response = await this.client.models.generateContent({
-                model: this.model,
-                contents: prompt,
+                model: options?.model ?? this.model,
+                contents,
                 config: {
-                    maxOutputTokens: 256,
-                    temperature: 0.2,
+                    maxOutputTokens: options?.maxOutputTokens ?? 256,
+                    temperature: options?.temperature ?? 0.2,
+                    systemInstruction: options?.systemInstruction,
+                    ...(options?.structuredResponses
+                        ? { responseMimeType: "application/json" }
+                        : {}),
                     httpOptions: {
                         timeout: REQUEST_TIMEOUT_MS,
                         retryOptions: { attempts: 1 },
