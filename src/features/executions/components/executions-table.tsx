@@ -5,7 +5,10 @@ import { getAgentIcon } from "@/features/agents/agent-icons";
 import { isAgentIconId } from "@/features/agents/agents-data";
 import { ExecutionDate } from "@/features/executions/components/execution-date";
 import { ExecutionStatusBadge } from "@/features/executions/components/execution-status-badge";
-import type { ExecutionListItem } from "@/features/executions/executions-data";
+import {
+    buildExecutionDetailHref,
+    type ExecutionListItem,
+} from "@/features/executions/executions-data";
 import { formatExecutionDuration } from "@/features/executions/executions-format";
 
 const headerClassName =
@@ -13,8 +16,11 @@ const headerClassName =
 
 export function ExecutionsTable({
     items,
+    returnTo,
 }: {
     items: ExecutionListItem[];
+    /** Current listing URL, so the details page can link back to it. */
+    returnTo: string;
 }) {
     return (
         <div className="min-w-0 rounded-xl border border-border/80 bg-card">
@@ -61,7 +67,7 @@ export function ExecutionsTable({
                             >
                                 <td className="max-w-[320px] px-4 py-3 pl-5">
                                     <Link
-                                        href={`/executions/${execution.id}`}
+                                        href={buildExecutionDetailHref(execution.id, returnTo)}
                                         title={execution.taskDescription}
                                         className="block truncate text-xs font-medium hover:underline focus-visible:underline"
                                     >

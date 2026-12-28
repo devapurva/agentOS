@@ -39,3 +39,11 @@ export function formatExecutionDate(isoDate: string, timeZone?: string) {
         ...(timeZone ? { timeZone } : {}),
     }).format(date);
 }
+
+/** Formats a token count. Null means the provider did not report usage. */
+export function formatTokenCount(tokens: number | null) {
+    if (tokens === null || !Number.isFinite(tokens) || tokens < 0) {
+        return "Not reported";
+    }
+    return new Intl.NumberFormat("en-US").format(tokens);
+}

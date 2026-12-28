@@ -3,7 +3,9 @@ import "server-only";
 import {
     EXECUTIONS_PAGE_SIZE,
     isExecutionStatus,
+    isUuid,
     type Execution,
+    type ExecutionDetail,
     type ExecutionCreateInput,
     type ExecutionListItem,
     type ExecutionListParams,
@@ -442,6 +444,91 @@ export async function listExecutions(
         throw new ExecutionQueryError(
             "query_failed",
             "Executions could not be loaded.",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Details
+// ---------------------------------------------------------------------------
+
+const EXECUTION_DETAIL_COLUMNS =
+    "id,agent_id,task_description,input,output,error_message,status,started_at,completed_at,duration_ms,input_tokens,output_tokens,total_tokens,created_at,agent:agents!executions_agent_user_fkey(name,icon_id)";
+
+type ExecutionDetailRow = Omit<
+    ExecutionRow,
+    "user_id"
+> & {
+    agent: ExecutionListAgent | ExecutionListAgent[] | null;
+};
+
+function mapExecutionDetailRow(row: ExecutionDetailRow): ExecutionDetail {
+    if (!isExecutionStatus(row.status)) {
+        throw new Error(`Execution ${row.id} has an unsupported status.`);
+    }
+
+    const agent = Array.isArray(row.agent) ? row.agent[0] : row.agent;
+
+    return {
+        id: row.id,
+        agentId: row.agent_id,
+        agentName: agent?.name ?? null,
+        agentIconId: agent?.icon_id ?? null,
+        taskDescription: row.task_description,
+        input: row.input,
+        output: row.output,
+        errorMessage: row.error_message,
+        status: row.status,
+        startedAt: row.started_at,
+        completedAt: row.completed_at,
+        durationMs: row.duration_ms,
+        inputTokens: row.input_tokens,
+        outputTokens: row.output_tokens,
+        totalTokens: row.total_tokens,
+        createdAt: row.created_at,
+    };
+}
+
+/**
+ * Loads one execution owned by the signed-in user.
+ *
+ * Returns null for malformed IDs and for executions that do not exist or
+ * belong to someone else, so callers cannot tell those cases apart. The user
+ * ID comes from the server-validated session and is applied in the query in
+ * addition to RLS. Real failures throw an ExecutionQueryError.
+ */
+export async function getExecutionDetail(
+    supabase: ExecutionsSupabaseClient,
+    id: string,
+): Promise<ExecutionDetail | null> {
+    if (!isUuid(id)) return null;
+
+    try {
+        const userId = await getAuthenticatedUserId(supabase);
+
+        const { data, error } = await supabase
+            .from("executions")
+            .select(EXECUTION_DETAIL_COLUMNS)
+            .eq("id", id)
+            .eq("user_id", userId)
+            .maybeSingle()
+            .overrideTypes<ExecutionDetailRow, { merge: false }>();
+
+        if (error) {
+            logQueryFailure(error);
+            throw new ExecutionQueryError(
+                "query_failed",
+                "The execution could not be loaded.",
+            );
+        }
+
+        return data ? mapExecutionDetailRow(data) : null;
+    } catch (error) {
+        if (error instanceof ExecutionQueryError) throw error;
+        logQueryFailure(error);
+        throw new ExecutionQueryError(
+            "query_failed",
+            "The execution could not be loaded.",
         );
     }
 }

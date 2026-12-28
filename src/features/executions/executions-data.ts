@@ -153,3 +153,78 @@ export function buildExecutionListHref(params: ExecutionListParams) {
     const queryString = searchParams.toString();
     return queryString ? `/executions?${queryString}` : "/executions";
 }
+
+const UUID_PATTERN =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: unknown): value is string {
+    return typeof value === "string" && UUID_PATTERN.test(value);
+}
+
+/** Everything the details page shows. `userId` is deliberately omitted. */
+export type ExecutionDetail = {
+    id: string;
+    agentId: string;
+    /** Null when the agent relation could not be resolved. */
+    agentName: string | null;
+    agentIconId: string | null;
+    taskDescription: string;
+    input: string;
+    output: string | null;
+    errorMessage: string | null;
+    status: ExecutionStatus;
+    startedAt: string | null;
+    completedAt: string | null;
+    durationMs: number | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    totalTokens: number | null;
+    createdAt: string;
+};
+
+const EXECUTIONS_LIST_PATH = "/executions";
+const RETURN_TO_MAX_LENGTH = 400;
+
+/**
+ * Validates an untrusted `returnTo` value and returns a safe local listing
+ * URL. Only `/executions` with an optional query string is accepted, and the
+ * result is rebuilt from the parsed q/status/page values, so nothing else
+ * from the input can survive. Anything else falls back to `/executions`.
+ */
+export function parseExecutionReturnTo(
+    raw: string | string[] | undefined,
+): string {
+    const value = firstValue(raw);
+    if (
+        !value ||
+        value.length > RETURN_TO_MAX_LENGTH ||
+        // Control characters, backslashes and fragments are never valid.
+        /[\p{Cc}\\#]/u.test(value)
+    ) {
+        return EXECUTIONS_LIST_PATH;
+    }
+
+    let queryString = "";
+    if (value.startsWith(`${EXECUTIONS_LIST_PATH}?`)) {
+        queryString = value.slice(EXECUTIONS_LIST_PATH.length + 1);
+    } else if (value !== EXECUTIONS_LIST_PATH) {
+        return EXECUTIONS_LIST_PATH;
+    }
+
+    const searchParams = new URLSearchParams(queryString);
+    return buildExecutionListHref(
+        parseExecutionListParams({
+            q: searchParams.get("q") ?? undefined,
+            status: searchParams.get("status") ?? undefined,
+            page: searchParams.get("page") ?? undefined,
+        }),
+    );
+}
+
+/** Details link that remembers the listing the user came from. */
+export function buildExecutionDetailHref(id: string, returnTo: string) {
+    const base = `/executions/${id}`;
+    return returnTo === EXECUTIONS_LIST_PATH
+        ? base
+        : `${base}?returnTo=${encodeURIComponent(returnTo)}`;
+}

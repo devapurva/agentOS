@@ -107,7 +107,10 @@ export async function ExecutionsPage({ searchParams }: ExecutionsPageProps) {
                         <ExecutionEmptyState hasFilters={hasFilters} />
                     ) : (
                         <>
-                            <ExecutionsTable items={outcome.result.items} />
+                            <ExecutionsTable
+                                items={outcome.result.items}
+                                returnTo={buildExecutionListHref(params)}
+                            />
                             <ExecutionPagination
                                 result={outcome.result}
                                 filters={{
