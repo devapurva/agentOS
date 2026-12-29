@@ -27,6 +27,7 @@ import {
     type FlowEdge,
     type FlowNode,
 } from "@/features/workflows/builder/flow-adapter";
+import { NodeInspector } from "@/features/workflows/components/node-inspector";
 import {
     NODE_DRAG_MIME_TYPE,
     NodePalette,
@@ -184,73 +185,76 @@ export function WorkflowCanvas() {
     return (
         <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
             <NodePalette onAdd={addNodeNearCenter} />
-            <div
-                ref={canvasRef}
-                className="relative min-h-0 min-w-0 flex-1"
-                onDragOver={(event) => {
-                    if (
-                        !event.dataTransfer.types.includes(NODE_DRAG_MIME_TYPE)
-                    ) {
-                        return;
-                    }
-                    event.preventDefault();
-                    event.dataTransfer.dropEffect = "copy";
-                }}
-                onDrop={handleDrop}
-            >
-                <ReactFlow<FlowNode, FlowEdge>
-                    aria-label="Workflow canvas"
-                    nodes={nodes}
-                    edges={edges}
-                    nodeTypes={nodeTypes}
-                    onNodesChange={applyNodeChanges}
-                    onEdgesChange={applyEdgeChanges}
-                    onConnect={handleConnect}
-                    onConnectEnd={handleConnectEnd}
-                    isValidConnection={isValidConnection}
-                    deleteKeyCode={deleteKeys}
-                    // null makes arrowheads use the edge colour set above.
-                    defaultMarkerColor={null}
-                    fitView
-                    fitViewOptions={fitViewOptions}
-                    minZoom={0.2}
-                    style={canvasStyle}
-                >
-                    <Background gap={20} />
-                    <Controls
-                        showInteractive={false}
-                        fitViewOptions={fitViewOptions}
-                    />
-                </ReactFlow>
-                {nodes.length === 0 && (
-                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
-                        <p className="text-sm font-semibold">
-                            Your canvas is empty
-                        </p>
-                        <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted-foreground">
-                            Add an Input node to begin, then connect it to the
-                            next step.
-                        </p>
-                    </div>
-                )}
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
                 <div
-                    role="status"
-                    className="pointer-events-none absolute inset-x-3 top-3 flex justify-center"
+                    ref={canvasRef}
+                    className="relative min-h-0 min-w-0 flex-1"
+                    onDragOver={(event) => {
+                        if (
+                            !event.dataTransfer.types.includes(NODE_DRAG_MIME_TYPE)
+                        ) {
+                            return;
+                        }
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "copy";
+                    }}
+                    onDrop={handleDrop}
                 >
-                    {notice && (
-                        <p className="pointer-events-auto flex items-center gap-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">
-                            {notice}
-                            <button
-                                type="button"
-                                aria-label="Dismiss message"
-                                onClick={() => setNotice("")}
-                                className="rounded-md p-0.5 text-muted-foreground hover:bg-accent"
-                            >
-                                <X className="size-3.5" aria-hidden="true" />
-                            </button>
-                        </p>
+                    <ReactFlow<FlowNode, FlowEdge>
+                        aria-label="Workflow canvas"
+                        nodes={nodes}
+                        edges={edges}
+                        nodeTypes={nodeTypes}
+                        onNodesChange={applyNodeChanges}
+                        onEdgesChange={applyEdgeChanges}
+                        onConnect={handleConnect}
+                        onConnectEnd={handleConnectEnd}
+                        isValidConnection={isValidConnection}
+                        deleteKeyCode={deleteKeys}
+                        // null makes arrowheads use the edge colour set above.
+                        defaultMarkerColor={null}
+                        fitView
+                        fitViewOptions={fitViewOptions}
+                        minZoom={0.2}
+                        style={canvasStyle}
+                    >
+                        <Background gap={20} />
+                        <Controls
+                            showInteractive={false}
+                            fitViewOptions={fitViewOptions}
+                        />
+                    </ReactFlow>
+                    {nodes.length === 0 && (
+                        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+                            <p className="text-sm font-semibold">
+                                Your canvas is empty
+                            </p>
+                            <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted-foreground">
+                                Add an Input node to begin, then connect it to the
+                                next step.
+                            </p>
+                        </div>
                     )}
+                    <div
+                        role="status"
+                        className="pointer-events-none absolute inset-x-3 top-3 flex justify-center"
+                    >
+                        {notice && (
+                            <p className="pointer-events-auto flex items-center gap-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">
+                                {notice}
+                                <button
+                                    type="button"
+                                    aria-label="Dismiss message"
+                                    onClick={() => setNotice("")}
+                                    className="rounded-md p-0.5 text-muted-foreground hover:bg-accent"
+                                >
+                                    <X className="size-3.5" aria-hidden="true" />
+                                </button>
+                            </p>
+                        )}
+                    </div>
                 </div>
+                <NodeInspector />
             </div>
         </div>
     );

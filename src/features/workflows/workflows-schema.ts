@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isUuid } from "@/features/executions/executions-data";
 import {
+    WORKFLOW_CONDITION_VALUE_MAX_LENGTH,
     WORKFLOW_DESCRIPTION_MAX_LENGTH,
     WORKFLOW_ID_MAX_LENGTH,
     WORKFLOW_MAX_COORDINATE,
@@ -10,7 +11,8 @@ import {
     WORKFLOW_NODE_LABEL_MAX_LENGTH,
     WORKFLOW_SCHEMA_VERSION,
     conditionHandles,
-    workflowNodeTypes,
+    conditionOperators,
+    simulatedToolIds,
     type WorkflowDefinition,
 } from "@/features/workflows/workflows-data";
 import {
@@ -42,14 +44,51 @@ const coordinate = z
     .min(-WORKFLOW_MAX_COORDINATE)
     .max(WORKFLOW_MAX_COORDINATE);
 
-const nodeSchema = z.strictObject({
+/**
+ * The configuration fields of each node type that has any. A draft may omit
+ * them; execution readiness requires all of them.
+ */
+export const nodeConfigFields = {
+    agent: { agentId: z.string().refine(isUuid) },
+    tool: { toolId: z.enum(simulatedToolIds) },
+    condition: {
+        operator: z.enum(conditionOperators),
+        // Not trimmed: conditions compare the exact text.
+        value: storableString.max(WORKFLOW_CONDITION_VALUE_MAX_LENGTH),
+    },
+};
+
+const label = storableString.trim().min(1).max(WORKFLOW_NODE_LABEL_MAX_LENGTH);
+
+const nodeShape = {
     id: elementId,
-    type: z.enum(workflowNodeTypes),
     position: z.strictObject({ x: coordinate, y: coordinate }),
-    data: z.strictObject({
-        label: storableString.trim().min(1).max(WORKFLOW_NODE_LABEL_MAX_LENGTH),
+};
+
+function configurableNode<
+    Type extends keyof typeof nodeConfigFields,
+    Shape extends z.ZodRawShape,
+>(type: Type, fields: Shape) {
+    return z.strictObject({
+        ...nodeShape,
+        type: z.literal(type),
+        data: z.strictObject({
+            label,
+            config: z.strictObject(fields).partial().optional(),
+        }),
+    });
+}
+
+const nodeSchema = z.discriminatedUnion("type", [
+    z.strictObject({
+        ...nodeShape,
+        type: z.enum(["input", "output", "approval"]),
+        data: z.strictObject({ label }),
     }),
-});
+    configurableNode("agent", nodeConfigFields.agent),
+    configurableNode("tool", nodeConfigFields.tool),
+    configurableNode("condition", nodeConfigFields.condition),
+]);
 
 const edgeSchema = z.strictObject({
     id: elementId,

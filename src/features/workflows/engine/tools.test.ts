@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { runSimulatedTool } from "@/features/workflows/engine/tools";
 import {
-    runSimulatedTool,
     simulatedToolIds,
-} from "@/features/workflows/engine/tools";
+    type SimulatedToolId,
+} from "@/features/workflows/workflows-data";
 
 const use = (toolId: string, input: string) =>
     runSimulatedTool(
-        { runId: "run-1", nodeId: "t", input, config: { toolId } },
+        {
+            runId: "run-1",
+            nodeId: "t",
+            input,
+            // Tests also pass IDs that the type rules out.
+            config: { toolId: toolId as SimulatedToolId },
+        },
         { signal: new AbortController().signal },
     );
 

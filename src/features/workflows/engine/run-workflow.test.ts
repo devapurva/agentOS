@@ -5,14 +5,13 @@ import { runWorkflow } from "@/features/workflows/engine/run-workflow";
 import {
     agent,
     branching,
-    branchingConfig,
     clock,
+    configured,
     contains,
     definition,
     edge,
     fakeHandlers,
     linear,
-    linearConfig,
     node,
     run,
     trace,
@@ -20,7 +19,6 @@ import {
 import {
     ENGINE_MAX_TEXT_LENGTH,
     NodeExecutionError,
-    type NodeConfigs,
 } from "@/features/workflows/engine/types";
 
 const skipped = (events: WorkflowEvent[]) =>
@@ -56,7 +54,7 @@ describe("linear runs", () => {
                 runId: "run-1",
                 nodeId: "ai",
                 input: "hi",
-                config: linearConfig.ai,
+                config: agent,
             },
             { signal: expect.any(AbortSignal) },
         );
@@ -85,13 +83,11 @@ describe("linear runs", () => {
 
     it("is not affected by changes to the caller's data during a run", async () => {
         const draft = structuredClone(linear);
-        const config = structuredClone(linearConfig) as Record<string, unknown>;
         const { result } = await run({
             definition: draft,
-            config,
             onEvent: () => {
                 draft.edges.length = 0;
-                delete config.up;
+                for (const { data } of draft.nodes) delete data.config;
             },
         });
 
@@ -101,7 +97,7 @@ describe("linear runs", () => {
 
 describe("branching", () => {
     const branchRun = (input: string) =>
-        run({ definition: branching, config: branchingConfig, input });
+        run({ definition: branching, input });
 
     it("takes the true branch and skips the false one", async () => {
         const { result, events } = await branchRun("urgent");
@@ -131,20 +127,22 @@ describe("branching", () => {
         "skips the output on the branch not taken (%s)",
         async (input, taken, other) => {
             const { result, events } = await run({
-                definition: definition(
-                    [
-                        node("i", "input"),
-                        node("j", "condition"),
-                        node("yes-out", "output"),
-                        node("no-out", "output"),
-                    ],
-                    [
-                        edge("i", "j"),
-                        edge("j", "yes-out", "true"),
-                        edge("j", "no-out", "false"),
-                    ],
+                definition: configured(
+                    definition(
+                        [
+                            node("i", "input"),
+                            node("j", "condition"),
+                            node("yes-out", "output"),
+                            node("no-out", "output"),
+                        ],
+                        [
+                            edge("i", "j"),
+                            edge("j", "yes-out", "true"),
+                            edge("j", "no-out", "false"),
+                        ],
+                    ),
+                    { j: contains("yes") },
                 ),
-                config: { j: contains("yes") },
                 input,
             });
 
@@ -165,11 +163,13 @@ describe("branching", () => {
         ["not_equals", "hello", "bye", "true"],
     ])("evaluates %s %j against %j", async (operator, value, input, branch) => {
         const { events } = await run({
-            definition: definition(
-                [node("i", "input"), node("j", "condition"), node("o", "output")],
-                [edge("i", "j"), edge("j", "o", "true"), edge("j", "o", "false")],
+            definition: configured(
+                definition(
+                    [node("i", "input"), node("j", "condition"), node("o", "output")],
+                    [edge("i", "j"), edge("j", "o", "true"), edge("j", "o", "false")],
+                ),
+                { j: { operator, value } },
             ),
-            config: { j: { operator, value } as NodeConfigs[string] },
             input,
         });
 
@@ -180,11 +180,13 @@ describe("branching", () => {
         "runs a node once when both branches lead to it (%s)",
         async (input) => {
             const { result } = await run({
-                definition: definition(
-                    [node("i", "input"), node("j", "condition"), node("o", "output")],
-                    [edge("i", "j"), edge("j", "o", "true"), edge("j", "o", "false")],
+                definition: configured(
+                    definition(
+                        [node("i", "input"), node("j", "condition"), node("o", "output")],
+                        [edge("i", "j"), edge("j", "o", "true"), edge("j", "o", "false")],
+                    ),
+                    { j: contains("yes") },
                 ),
-                config: { j: contains("yes") },
                 input,
             });
 
@@ -206,8 +208,11 @@ describe("branching", () => {
         ]);
 
         const { result } = await run({
-            definition: definition(nodes, edges),
-            config: { z: agent, b: agent, B: agent },
+            definition: configured(definition(nodes, edges), {
+                z: agent,
+                b: agent,
+                B: agent,
+            }),
         });
 
         // Code unit order, which does not depend on the locale.
@@ -222,7 +227,6 @@ describe("branching", () => {
                 [node("i", "input"), node("y", "output"), node("x", "output")],
                 [edge("i", "y"), edge("i", "x")],
             ),
-            config: {},
         });
 
         expect(result).toMatchObject({
@@ -252,13 +256,7 @@ describe("determinism", () => {
                 ],
             };
             const events = async (shape: unknown) =>
-                (
-                    await run({
-                        definition: shape,
-                        config: branchingConfig,
-                        input,
-                    })
-                ).events;
+                (await run({ definition: shape, input })).events;
 
             const expected = await events(branching);
             expect(await events(reversed)).toEqual(expected);
@@ -277,7 +275,6 @@ describe("determinism", () => {
                 ],
                 [edge("i", "c"), edge("i", "a"), edge("i", "b")],
             ),
-            config: {},
         });
 
         expect(
@@ -366,11 +363,13 @@ describe("size limit", () => {
 
     it("applies to a join that grows past the limit", async () => {
         const { result } = await run({
-            definition: definition(
-                [node("i", "input"), node("a", "tool"), node("o", "output")],
-                [edge("i", "a"), edge("i", "o"), edge("a", "o")],
+            definition: configured(
+                definition(
+                    [node("i", "input"), node("a", "tool"), node("o", "output")],
+                    [edge("i", "a"), edge("i", "o"), edge("a", "o")],
+                ),
+                { a: { toolId: "uppercase" } },
             ),
-            config: { a: { toolId: "uppercase" } },
             input: "x".repeat(ENGINE_MAX_TEXT_LENGTH),
         });
 
@@ -428,7 +427,6 @@ describe("event delivery", () => {
             const running = runWorkflow({
                 runId: "run-1",
                 definition: linear,
-                config: linearConfig,
                 input: "hi",
                 handlers,
                 now: clock(),
@@ -463,27 +461,29 @@ describe("joined input limit", () => {
             output: nodeId === "m" ? "ok" : "x".repeat(lengths[nodeId]),
         }));
         const outcome = await run({
-            definition: definition(
-                [
-                    node("i", "input"),
-                    node("a", "agent"),
-                    node("b", "agent"),
-                    node("m", type),
-                    node("o", "output"),
-                ],
-                [
-                    edge("i", "a"),
-                    edge("i", "b"),
-                    edge("a", "m"),
-                    edge("b", "m"),
-                    edge("m", "o"),
-                ],
+            definition: configured(
+                definition(
+                    [
+                        node("i", "input"),
+                        node("a", "agent"),
+                        node("b", "agent"),
+                        node("m", type),
+                        node("o", "output"),
+                    ],
+                    [
+                        edge("i", "a"),
+                        edge("i", "b"),
+                        edge("a", "m"),
+                        edge("b", "m"),
+                        edge("m", "o"),
+                    ],
+                ),
+                {
+                    a: agent,
+                    b: agent,
+                    m: type === "agent" ? agent : { toolId: "word_count" },
+                },
             ),
-            config: {
-                a: agent,
-                b: agent,
-                m: type === "agent" ? agent : { toolId: "word_count" },
-            },
             handlers,
         });
         const reached = [

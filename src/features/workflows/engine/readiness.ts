@@ -3,25 +3,19 @@
  * this is stricter than the definition schema, which it builds on.
  */
 import { z } from "zod";
-import { isUuid } from "@/features/executions/executions-data";
 import { compareIds, getExecutionOrder } from "@/features/workflows/engine/order";
-import { simulatedToolIds } from "@/features/workflows/engine/tools";
+import { ENGINE_MAX_AGENT_NODES } from "@/features/workflows/engine/types";
 import {
-    ENGINE_MAX_AGENT_NODES,
-    ENGINE_MAX_CONDITION_VALUE_LENGTH,
-    conditionOperators,
+    conditionHandles,
     type AgentNodeConfig,
     type ConditionNodeConfig,
     type ToolNodeConfig,
-} from "@/features/workflows/engine/types";
-import {
-    conditionHandles,
     type WorkflowDefinition,
     type WorkflowEdge,
     type WorkflowNode,
 } from "@/features/workflows/workflows-data";
 import {
-    isStorableText,
+    nodeConfigFields,
     workflowDefinitionSchema,
 } from "@/features/workflows/workflows-schema";
 
@@ -35,7 +29,6 @@ export type ReadinessIssueCode =
     | "unsupported_node"
     | "too_many_agents"
     | "invalid_config"
-    | "unexpected_config"
     | "invalid_input"
     | "input_too_long";
 
@@ -62,19 +55,12 @@ export type Readiness =
       }
     | { ready: false; issues: ReadinessIssue[] };
 
-const agentConfigSchema = z.strictObject({
-    agentId: z.string().refine(isUuid),
-});
-const toolConfigSchema = z.strictObject({
-    toolId: z.enum(simulatedToolIds),
-});
+// Every field is required here, unlike in a saved draft.
+const agentConfigSchema = z.strictObject(nodeConfigFields.agent);
+const toolConfigSchema = z.strictObject(nodeConfigFields.tool);
 const conditionConfigSchema = z.strictObject({
-    operator: z.enum(conditionOperators),
-    value: z
-        .string()
-        .min(1)
-        .max(ENGINE_MAX_CONDITION_VALUE_LENGTH)
-        .refine(isStorableText),
+    ...nodeConfigFields.condition,
+    value: nodeConfigFields.condition.value.min(1),
 });
 
 function findReachable(startId: string, edges: readonly WorkflowEdge[]) {
@@ -121,10 +107,11 @@ function findOpenPaths(
     });
 }
 
-function toRunnableNode(
-    { id, type }: WorkflowNode,
-    config: unknown,
-): RunnableNode | ReadinessIssue {
+function toRunnableNode({
+    id,
+    type,
+    data: { config },
+}: WorkflowNode): RunnableNode | ReadinessIssue {
     const invalid: ReadinessIssue = {
         code: "invalid_config",
         nodeId: id,
@@ -138,15 +125,10 @@ function toRunnableNode(
                 nodeId: id,
                 message: "Human approval nodes can't be run yet.",
             };
+        // The definition schema rejects configuration on these.
         case "input":
         case "output":
-            return config === undefined
-                ? { id, type }
-                : {
-                      code: "unexpected_config",
-                      nodeId: id,
-                      message: `An ${type} node takes no configuration.`,
-                  };
+            return { id, type };
         case "agent": {
             const parsed = agentConfigSchema.safeParse(config);
             return parsed.success ? { id, type, config: parsed.data } : invalid;
@@ -162,10 +144,7 @@ function toRunnableNode(
     }
 }
 
-export function checkReadiness(
-    definition: unknown,
-    config: unknown,
-): Readiness {
+export function checkReadiness(definition: unknown): Readiness {
     const parsed = workflowDefinitionSchema.safeParse(definition);
     if (!parsed.success) {
         return {
@@ -174,18 +153,6 @@ export function checkReadiness(
                 code: "invalid_definition",
                 message,
             })),
-        };
-    }
-    const configs = z.record(z.string(), z.unknown()).safeParse(config);
-    if (!configs.success) {
-        return {
-            ready: false,
-            issues: [
-                {
-                    code: "invalid_config",
-                    message: "Node configuration must be an object.",
-                },
-            ],
         };
     }
 
@@ -233,34 +200,19 @@ export function checkReadiness(
 
     const runnable = new Map<string, RunnableNode>();
     for (const node of sorted) {
-        const result = toRunnableNode(
-            node,
-            Object.hasOwn(configs.data, node.id)
-                ? configs.data[node.id]
-                : undefined,
-        );
+        const result = toRunnableNode(node);
         if ("code" in result) issues.push(result);
         else runnable.set(node.id, result);
-    }
-
-    const nodeIds = new Set(sorted.map(({ id }) => id));
-    for (const id of Object.keys(configs.data).sort(compareIds)) {
-        if (!nodeIds.has(id)) {
-            issues.push({
-                code: "unexpected_config",
-                nodeId: id,
-                message: "There is configuration for a node that doesn't exist.",
-            });
-        }
     }
 
     if (issues.length > 0) return { ready: false, issues };
 
     return {
         ready: true,
-        nodes: getExecutionOrder([...nodeIds], edges).map(
-            (id) => runnable.get(id) as RunnableNode,
-        ),
+        nodes: getExecutionOrder(
+            sorted.map(({ id }) => id),
+            edges,
+        ).map((id) => runnable.get(id) as RunnableNode),
         edges,
     };
 }

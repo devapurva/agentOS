@@ -1,6 +1,7 @@
 import type { EdgeChangeset, NodeChangeset } from "@xyflow/react";
 import { createStore } from "zustand/vanilla";
 import {
+    configData,
     toFlowEdge,
     toFlowGraph,
     toFlowNode,
@@ -10,8 +11,10 @@ import {
 } from "@/features/workflows/builder/flow-adapter";
 import {
     WORKFLOW_MAX_NODES,
+    compactNodeConfig,
     getNextNodeLabel,
     isConditionHandle,
+    type NodeConfigDraft,
     type SaveWorkflowResult,
     type Workflow,
     type WorkflowDefinition,
@@ -56,6 +59,8 @@ export type BuilderState = {
     /** Adds the edge, or returns why it is not allowed. */
     connect: (connection: ProposedConnection) => ConnectionProblem | null;
     deleteSelection: () => void;
+    /** Replaces a node's configuration; an empty one removes it. */
+    setNodeConfig: (nodeId: string, config: NodeConfigDraft) => void;
 
     /** Returns null when a save is running or cannot succeed. */
     beginSave: () => SaveSnapshot | null;
@@ -63,6 +68,19 @@ export type BuilderState = {
     /** Adopts a newer server version, unless that would lose local edits. */
     syncFromServer: (workflow: LoadedWorkflow) => void;
 };
+
+function isSameConfig(
+    a: NodeConfigDraft | undefined,
+    b: NodeConfigDraft | undefined,
+) {
+    const entries = Object.entries(a ?? {});
+    return (
+        entries.length === Object.keys(b ?? {}).length &&
+        entries.every(
+            ([key, value]) => b?.[key as keyof NodeConfigDraft] === value,
+        )
+    );
+}
 
 export type BuilderStore = ReturnType<typeof createBuilderStore>;
 
@@ -198,6 +216,29 @@ export function createBuilderStore(workflow: LoadedWorkflow) {
                 edit({
                     nodes: nodes.filter((node) => !removed.has(node.id)),
                     edges: remainingEdges,
+                });
+            },
+
+            setNodeConfig: (nodeId, config) => {
+                const { nodes } = get();
+                const node = nodes.find(({ id }) => id === nodeId);
+                const next = compactNodeConfig(config);
+                if (!node || isSameConfig(node.data.config, next)) return;
+
+                const { nodeType, label } = node.data;
+                edit({
+                    nodes: nodes.map((current) =>
+                        current === node
+                            ? {
+                                  ...node,
+                                  data: {
+                                      nodeType,
+                                      label,
+                                      ...configData(next),
+                                  },
+                              }
+                            : current,
+                    ),
                 });
             },
 

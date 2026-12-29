@@ -13,30 +13,16 @@ import type {
     SkipReason,
     WorkflowEvent,
 } from "@/features/workflows/engine/events";
-import type { ConditionHandle } from "@/features/workflows/workflows-data";
+import type {
+    AgentNodeConfig,
+    ConditionHandle,
+    ToolNodeConfig,
+} from "@/features/workflows/workflows-data";
 import type { AIUsage } from "@/lib/ai/types";
 
 /** Applies to the run input and to every node output, in UTF-16 units. */
 export const ENGINE_MAX_TEXT_LENGTH = 16_000;
 export const ENGINE_MAX_AGENT_NODES = 5;
-export const ENGINE_MAX_CONDITION_VALUE_LENGTH = 1_000;
-
-export const conditionOperators = ["contains", "equals", "not_equals"] as const;
-export type ConditionOperator = (typeof conditionOperators)[number];
-
-/*
- * Node configuration is not part of the persisted definition yet, so it is
- * passed to the engine separately, keyed by node ID.
- */
-export type AgentNodeConfig = { agentId: string };
-export type ToolNodeConfig = { toolId: string };
-export type ConditionNodeConfig = {
-    operator: ConditionOperator;
-    value: string;
-};
-export type NodeConfigs = Readonly<
-    Record<string, AgentNodeConfig | ToolNodeConfig | ConditionNodeConfig>
->;
 
 export type HandlerRequest<Config> = {
     runId: string;
@@ -93,10 +79,8 @@ export const preStartFailureCodes = [
 
 export type RunWorkflowOptions = {
     runId: string;
-    /** Untrusted: validated before anything runs. */
+    /** Untrusted: validated, including node config, before anything runs. */
     definition: unknown;
-    /** Untrusted: a NodeConfigs object. */
-    config: unknown;
     /** Untrusted: a string within the length limit. */
     input: unknown;
     handlers: NodeHandlers;

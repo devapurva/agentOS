@@ -1,5 +1,5 @@
 /**
- * Executes the workflows migration in PGlite, an in-memory PostgreSQL, and
+ * Executes the workflow migrations in PGlite, an in-memory PostgreSQL, and
  * checks what the database itself accepts. Supabase's auth schema, roles and
  * default privileges are minimal stand-ins, and requests made through the
  * Data API are imitated with SET ROLE.
@@ -21,11 +21,17 @@ import {
 
 vi.mock("server-only", () => ({}));
 
-const migrations = [
+// Applied in filename order, as Supabase applies them.
+const earlierMigrations = [
     // Provides public.set_updated_at(), which the workflows table relies on.
     "20261222000000_database_foundation.sql",
-    "20261230000000_workflows.sql",
+    "20261229000000_activity_events.sql",
 ];
+const workflowMigrations = [
+    "20261230000000_workflows.sql",
+    "20261231000000_workflow_node_config.sql",
+];
+const migrations = [...earlierMigrations, ...workflowMigrations];
 
 const readMigration = (file: string) =>
     readFileSync(
@@ -227,6 +233,223 @@ describe("definition validation agrees with the server-side schema", () => {
     });
 });
 
+const configured = (type: string, config: unknown) =>
+    def([{ ...node("a", type), data: { label: "L", config } }]);
+
+// Both sides limit length in code points, not in the UTF-16 code units that
+// String.prototype.length counts: 501 emoji fit within a limit of 1000.
+const characterClasses: [string, string][] = [
+    ["ASCII", "a"],
+    ["BMP", "\u6F22"],
+    ["supplementary-plane", "\u{1F600}"],
+];
+const around = (limit: number) =>
+    characterClasses.flatMap(([kind, character]) =>
+        [limit - 1, limit, limit + 1].map(
+            (length): [number, string, string, boolean] => [
+                length,
+                kind,
+                character.repeat(length),
+                length <= limit,
+            ],
+        ),
+    );
+
+describe("length limits agree with the server-side schema", () => {
+    const fields: [string, number, (text: string) => unknown][] = [
+        ["node label", 80, labelled],
+        ["node ID", 64, (id) => def([node(id)])],
+        [
+            "edge ID",
+            64,
+            (id) => def([node("a"), node("b")], [edge(id, "a", "b")]),
+        ],
+        [
+            "edge endpoints",
+            64,
+            (id) =>
+                def(
+                    [node(id), node("b"), node("c")],
+                    [edge("1", id, "b"), edge("2", "c", id)],
+                ),
+        ],
+        [
+            "condition value",
+            1000,
+            (value) => configured("condition", { value }),
+        ],
+    ];
+
+    describe.each(fields)("of a %s", (_field, limit, build) => {
+        it.each(around(limit))(
+            "with %i %s characters",
+            async (_length, _kind, text, valid) => {
+                const value = build(text);
+
+                expect({
+                    sql: await sqlAccepts(value),
+                    zod: zodAccepts(value),
+                }).toEqual({ sql: valid, zod: valid });
+            },
+        );
+    });
+
+    // Name and description are column checks, not part of the validator.
+    const columns: ["name" | "description", number][] = [
+        ["name", 120],
+        ["description", 500],
+    ];
+
+    describe.each(columns)("of a workflow %s", (column, limit) => {
+        it.each(around(limit))(
+            "with %i %s characters",
+            async (_length, _kind, text, valid) => {
+                const input = { name: "W", description: "", [column]: text };
+
+                expect(createWorkflowSchema.safeParse(input).success).toBe(
+                    valid,
+                );
+                expect(
+                    await as(OWNER, () =>
+                        outcome(
+                            db.query(
+                                `insert into public.workflows (user_id, name, description)
+                                 values ($1, $2, $3)`,
+                                [OWNER, input.name, input.description],
+                            ),
+                        ),
+                    ),
+                ).toBe(valid ? "ok" : CHECK_VIOLATION);
+            },
+        );
+    });
+});
+
+const AGENT = "c1111111-1111-4111-8111-111111111111";
+
+describe("node configuration agrees with the server-side schema", () => {
+    const condition = (config: object) => configured("condition", config);
+
+    it.each<[string, unknown, boolean]>([
+        ["an agent", configured("agent", { agentId: AGENT }), true],
+        ["an upper-case agent ID", configured("agent", { agentId: AGENT.toUpperCase() }), true],
+        ["the uppercase tool", configured("tool", { toolId: "uppercase" }), true],
+        ["the word count tool", configured("tool", { toolId: "word_count" }), true],
+        ["the sort lines tool", configured("tool", { toolId: "sort_lines" }), true],
+        ["a contains rule", condition({ operator: "contains", value: "a" }), true],
+        ["an equals rule", condition({ operator: "equals", value: " a\n" }), true],
+        ["a not-equals rule", condition({ operator: "not_equals", value: "a" }), true],
+        ["no agent configuration", def([node("a", "agent")]), true],
+        ["no tool configuration", def([node("a", "tool")]), true],
+        ["no condition configuration", def([node("a", "condition")]), true],
+        ["an empty agent configuration", configured("agent", {}), true],
+        ["an empty tool configuration", configured("tool", {}), true],
+        ["an operator alone", condition({ operator: "equals" }), true],
+        ["a value alone", condition({ value: "a" }), true],
+        ["an empty value", condition({ value: "" }), true],
+        ["1000 characters", condition({ value: "a".repeat(1000) }), true],
+        ["1001 characters", condition({ value: "a".repeat(1001) }), false],
+        ["1000 astral characters", condition({ value: "😀".repeat(1000) }), true],
+        ["1001 astral characters", condition({ value: "😀".repeat(1001) }), false],
+        ["an invalid UUID", configured("agent", { agentId: "me" }), false],
+        ["an empty agent ID", configured("agent", { agentId: "" }), false],
+        ["a UUID with a newline", configured("agent", { agentId: `${AGENT}\n` }), false],
+        ["a null agent ID", configured("agent", { agentId: null }), false],
+        ["a numeric agent ID", configured("agent", { agentId: 1 }), false],
+        ["an unknown tool", configured("tool", { toolId: "shell" }), false],
+        ["a null tool ID", configured("tool", { toolId: null }), false],
+        ["an unknown operator", condition({ operator: "matches" }), false],
+        ["a null operator", condition({ operator: null }), false],
+        ["a null value", condition({ value: null }), false],
+        ["a numeric value", condition({ value: 1 }), false],
+        ["a bad field beside a good one", condition({ operator: "equals", value: 1 }), false],
+        ["null configuration", configured("agent", null), false],
+        ["array configuration", configured("tool", []), false],
+        ["text configuration", configured("tool", "uppercase"), false],
+        ["an unknown agent key", configured("agent", { agentId: AGENT, prompt: "x" }), false],
+        ["an unknown tool key", configured("tool", { extra: 1 }), false],
+        ["an unknown condition key", condition({ toolId: "uppercase" }), false],
+        ["another type's field", configured("agent", { toolId: "uppercase" }), false],
+        ["configuration on an input", configured("input", {}), false],
+        ["configuration on an output", configured("output", {}), false],
+        ["configuration on an approval", configured("approval", {}), false],
+        ["an unknown data key beside config", def([{ ...node("a"), data: { label: "L", config: {}, x: 1 } }]), false],
+        ["configuration without a label", def([{ ...node("a"), data: { config: {} } }]), false],
+    ])("%s", async (_name, value, expected) => {
+        expect({ sql: await sqlAccepts(value), zod: zodAccepts(value) }).toEqual({
+            sql: expected,
+            zod: expected,
+        });
+    });
+
+    // jsonb cannot hold these, so the cast fails before the validator runs.
+    it.each(["a\u0000", "a\ud800"])(
+        "refuses the unstorable value %j",
+        async (text) => {
+            const value = condition({ value: text });
+
+            expect(zodAccepts(value)).toBe(false);
+            await expect(sqlAccepts(value)).rejects.toThrow();
+        },
+    );
+});
+
+describe("upgrading from the previous validator", () => {
+    const upgraded = new PGlite();
+    const config = { operator: "equals" as const, value: "  padded\n" };
+    const withConfig = {
+        schemaVersion: 1 as const,
+        nodes: [
+            {
+                id: "a",
+                type: "condition" as const,
+                position: { x: 1, y: 2 },
+                data: { label: "L", config },
+            },
+        ],
+        edges: [],
+    };
+
+    beforeAll(async () => {
+        await upgraded.exec(SUPABASE_STAND_INS);
+        for (const file of [...earlierMigrations, workflowMigrations[0]]) {
+            await upgraded.exec(readMigration(file));
+        }
+        await upgraded.query("insert into auth.users (id) values ($1)", [OWNER]);
+    }, 60_000);
+
+    afterAll(() => upgraded.close());
+
+    it("keeps existing workflows and then stores configuration", async () => {
+        const client = repositoryClient(OWNER, upgraded);
+        const id = await createWorkflow(client, {
+            name: "Old",
+            description: "",
+        });
+        const before = def([node("a", "condition")]) as Parameters<
+            typeof updateWorkflow
+        >[1]["definition"];
+        await updateWorkflow(client, { id, revision: 1, definition: before });
+
+        // The previous validator refuses configuration.
+        await expect(
+            updateWorkflow(client, { id, revision: 2, definition: withConfig }),
+        ).rejects.toMatchObject({ kind: "query_failed" });
+
+        await upgraded.exec(readMigration(workflowMigrations[1]));
+
+        expect((await getWorkflow(client, id))?.definition).toEqual(before);
+        expect(
+            await updateWorkflow(client, {
+                id,
+                revision: 2,
+                definition: withConfig,
+            }),
+        ).toEqual({ status: "updated", revision: 3 });
+        expect((await getWorkflow(client, id))?.definition).toEqual(withConfig);
+    });
+});
+
 describe("direct writes by a signed-in user", () => {
     let id: string;
 
@@ -405,7 +628,7 @@ describe("direct writes by a signed-in user", () => {
  * functions as SQL against this database. Column names come from the
  * repository, never from test input.
  */
-function repositoryClient(userId: string) {
+function repositoryClient(userId: string, database = db) {
     const from = (table: string) => {
         let values: Record<string, unknown> = {};
         let action: "select" | "insert" | "update" = "select";
@@ -429,7 +652,11 @@ function repositoryClient(userId: string) {
                 update: `update public.${table} set ${keys.map((key, i) => `${key} = ${assignments[i]}`)}${where} returning ${columns}`,
             }[action];
             try {
-                const { rows } = await as(userId, () => db.query(sql, params));
+                const { rows } = await as(
+                    userId,
+                    () => database.query(sql, params),
+                    database,
+                );
                 return { data: rows[0] ?? null, error: null };
             } catch (error) {
                 return { data: null, error };
@@ -487,14 +714,21 @@ describe("repository saves against the database", () => {
             description: "",
         });
         expect((await getWorkflow(client, id))?.revision).toBe(1);
-        const createdAt = await updatedAt(id);
+        // Backdated, so that the save below cannot share this timestamp.
+        await db.exec("alter table public.workflows disable trigger user");
+        await db.query(
+            "update public.workflows set updated_at = $2 where id = $1",
+            [id, "2000-01-01T00:00:00Z"],
+        );
+        await db.exec("alter table public.workflows enable trigger user");
+        const backdated = await updatedAt(id);
 
         const draft = workflowDefinitionSchema.parse(def(ab));
         const save = (revision: number) =>
             updateWorkflow(client, { id, revision, definition: draft });
 
         expect(await save(1)).toEqual({ status: "updated", revision: 2 });
-        expect(await updatedAt(id)).not.toBe(createdAt);
+        expect(await updatedAt(id)).not.toBe(backdated);
         expect(await save(2)).toEqual({ status: "updated", revision: 3 });
         expect(await save(2)).toEqual({ status: "conflict" });
         expect(await getWorkflow(client, id)).toMatchObject({
@@ -544,9 +778,10 @@ describe("workflows privileges", () => {
     const permissive = new PGlite();
 
     beforeAll(async () => {
-        const [foundation, workflows] = migrations.map(readMigration);
         await permissive.exec(SUPABASE_STAND_INS);
-        await permissive.exec(foundation);
+        for (const file of earlierMigrations) {
+            await permissive.exec(readMigration(file));
+        }
         await permissive.exec(PERMISSIVE_MIGRATOR);
         await permissive.exec("set role migrator");
         // Controls show what the defaults do without a REVOKE.
@@ -554,7 +789,9 @@ describe("workflows privileges", () => {
         await permissive.exec(
             "create function public.control() returns int language sql return 1",
         );
-        await permissive.exec(workflows);
+        for (const file of workflowMigrations) {
+            await permissive.exec(readMigration(file));
+        }
         await permissive.exec("reset role");
         await permissive.query(
             "insert into auth.users (id) values ($1), ($2)",
@@ -641,9 +878,12 @@ describe("workflows privileges", () => {
                 "select public.workflow_definition_is_valid($1::text::jsonb) as ok",
                 [JSON.stringify(def(ab))],
             );
+        // Timestamps are fixed in the past: now() can return the same value
+        // for consecutive statements, so it cannot show that a row was touched.
         const insertFor = (owner: string) =>
             query<{ id: string }>(
-                "insert into public.workflows (user_id, name) values ($1, 'W') returning id",
+                `insert into public.workflows (user_id, name, created_at, updated_at)
+                 values ($1, 'W', '2000-01-01Z', '2000-01-01Z') returning id`,
                 [owner],
             );
 
@@ -661,14 +901,21 @@ describe("workflows privileges", () => {
             expect((await validate()).rows).toEqual([{ ok: true }]);
 
             const { id } = (await insertFor(OWNER)).rows[0];
-            const updated = await query<{ revision: number; touched: boolean }>(
+            // The trigger must overwrite even a supplied updated_at with the
+            // time of this statement's transaction.
+            const updated = await query(
                 `update public.workflows
-                 set definition = $2::text::jsonb, revision = revision + 1
+                 set definition = $2::text::jsonb, revision = revision + 1,
+                     updated_at = '2001-01-01Z'
                  where id = $1
-                 returning revision, updated_at > created_at as touched`,
+                 returning revision,
+                     updated_at = now() as touched,
+                     created_at = '2000-01-01Z' as kept`,
                 [id, JSON.stringify(def(ab, [edge("1", "a", "b")]))],
             );
-            expect(updated.rows).toEqual([{ revision: 2, touched: true }]);
+            expect(updated.rows).toEqual([
+                { revision: 2, touched: true, kept: true },
+            ]);
 
             // The constraint and both triggers still reject bad writes.
             for (const set of [

@@ -4,12 +4,12 @@ import type { WorkflowEvent } from "@/features/workflows/engine/events";
 import { runWorkflow } from "@/features/workflows/engine/run-workflow";
 import { runSimulatedTool } from "@/features/workflows/engine/tools";
 import type {
-    NodeConfigs,
     NodeHandlers,
     RunWorkflowOptions,
 } from "@/features/workflows/engine/types";
 import type {
     ConditionHandle,
+    NodeConfigDraft,
     WorkflowDefinition,
     WorkflowEdge,
     WorkflowNodeType,
@@ -40,6 +40,28 @@ export const definition = (
     edges: WorkflowEdge[],
 ): WorkflowDefinition => ({ schemaVersion: 1, nodes, edges });
 
+/**
+ * A copy with configuration set on the named nodes. Configs are untyped, so
+ * that tests can also attach invalid ones.
+ */
+export const configured = (
+    shape: WorkflowDefinition,
+    configs: Record<string, unknown>,
+): WorkflowDefinition => ({
+    ...shape,
+    nodes: shape.nodes.map((current) =>
+        Object.hasOwn(configs, current.id)
+            ? {
+                  ...current,
+                  data: {
+                      ...current.data,
+                      config: configs[current.id] as NodeConfigDraft,
+                  },
+              }
+            : current,
+    ),
+});
+
 export const agent = { agentId: AGENT_ID };
 export const contains = (value: string) => ({
     operator: "contains" as const,
@@ -47,51 +69,52 @@ export const contains = (value: string) => ({
 });
 
 /** input -> agent -> tool -> output */
-export const linear = definition(
-    [
-        node("in", "input"),
-        node("ai", "agent"),
-        node("up", "tool"),
-        node("out", "output"),
-    ],
-    [edge("in", "ai"), edge("ai", "up"), edge("up", "out")],
+export const linear = configured(
+    definition(
+        [
+            node("in", "input"),
+            node("ai", "agent"),
+            node("up", "tool"),
+            node("out", "output"),
+        ],
+        [edge("in", "ai"), edge("ai", "up"), edge("up", "out")],
+    ),
+    { ai: agent, up: { toolId: "uppercase" } },
 );
-export const linearConfig: NodeConfigs = {
-    ai: agent,
-    up: { toolId: "uppercase" },
-};
 
 /**
  * input -> condition; true -> yes -> yes2; false -> no; yes2 and no -> join
  * -> output
  */
-export const branching = definition(
-    [
-        node("a-in", "input"),
-        node("b-if", "condition"),
-        node("c-yes", "agent"),
-        node("d-yes2", "agent"),
-        node("e-no", "agent"),
-        node("f-join", "tool"),
-        node("g-out", "output"),
-    ],
-    [
-        edge("a-in", "b-if"),
-        edge("b-if", "c-yes", "true"),
-        edge("c-yes", "d-yes2"),
-        edge("b-if", "e-no", "false"),
-        edge("d-yes2", "f-join"),
-        edge("e-no", "f-join"),
-        edge("f-join", "g-out"),
-    ],
+export const branching = configured(
+    definition(
+        [
+            node("a-in", "input"),
+            node("b-if", "condition"),
+            node("c-yes", "agent"),
+            node("d-yes2", "agent"),
+            node("e-no", "agent"),
+            node("f-join", "tool"),
+            node("g-out", "output"),
+        ],
+        [
+            edge("a-in", "b-if"),
+            edge("b-if", "c-yes", "true"),
+            edge("c-yes", "d-yes2"),
+            edge("b-if", "e-no", "false"),
+            edge("d-yes2", "f-join"),
+            edge("e-no", "f-join"),
+            edge("f-join", "g-out"),
+        ],
+    ),
+    {
+        "b-if": contains("urgent"),
+        "c-yes": agent,
+        "d-yes2": agent,
+        "e-no": agent,
+        "f-join": { toolId: "uppercase" },
+    },
 );
-export const branchingConfig: NodeConfigs = {
-    "b-if": contains("urgent"),
-    "c-yes": agent,
-    "d-yes2": agent,
-    "e-no": agent,
-    "f-join": { toolId: "uppercase" },
-};
 
 export function fakeHandlers() {
     return {
@@ -113,7 +136,6 @@ export async function run(options: Partial<RunWorkflowOptions> = {}) {
     const result = await runWorkflow({
         runId: "run-1",
         definition: linear,
-        config: linearConfig,
         input: "hi",
         handlers: fakeHandlers(),
         onEvent: (event) => {
