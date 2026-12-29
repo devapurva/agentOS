@@ -7,6 +7,7 @@ import {
 import { compareIds } from "@/features/workflows/engine/order";
 import {
     checkReadiness,
+    checkRunInput,
     type RunnableNode,
 } from "@/features/workflows/engine/readiness";
 import {
@@ -21,10 +22,7 @@ import type {
     ConditionHandle,
     ConditionNodeConfig,
 } from "@/features/workflows/workflows-data";
-import {
-    UNSUPPORTED_TEXT_MESSAGE,
-    isStorableText,
-} from "@/features/workflows/workflows-schema";
+import { isStorableText } from "@/features/workflows/workflows-schema";
 
 const JOIN_SEPARATOR = "\n\n";
 
@@ -165,23 +163,10 @@ export async function runWorkflow({
     if (!readiness.ready) {
         return { status: "rejected", issues: readiness.issues };
     }
-    const reject = (
-        code: "invalid_input" | "input_too_long",
-        message: string,
-    ): RunResult => ({ status: "rejected", issues: [{ code, message }] });
-
-    if (typeof input !== "string") {
-        return reject("invalid_input", "The input must be text.");
-    }
-    if (input.length > ENGINE_MAX_TEXT_LENGTH) {
-        return reject(
-            "input_too_long",
-            `The input must be ${ENGINE_MAX_TEXT_LENGTH} characters or fewer.`,
-        );
-    }
-    if (!isStorableText(input)) {
-        return reject("invalid_input", UNSUPPORTED_TEXT_MESSAGE);
-    }
+    const inputIssue = checkRunInput(input);
+    if (inputIssue) return { status: "rejected", issues: [inputIssue] };
+    // Narrowed by checkRunInput, which TypeScript cannot see.
+    const text = input as string;
 
     const { nodes, edges } = readiness;
     let seq = 0;
@@ -197,7 +182,7 @@ export async function runWorkflow({
 
     await emit({
         type: "run.started",
-        payload: { input, nodeIds: nodes.map(({ id }) => id) },
+        payload: { input: text, nodeIds: nodes.map(({ id }) => id) },
     });
 
     /** Only nodes that succeeded have an entry. */
@@ -238,7 +223,7 @@ export async function runWorkflow({
 
         const nodeInput =
             node.type === "input"
-                ? input
+                ? text
                 : incoming
                       .map((edge) => (results.get(edge.source) as NodeResult).output)
                       .join(JOIN_SEPARATOR);

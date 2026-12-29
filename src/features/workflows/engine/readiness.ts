@@ -4,7 +4,10 @@
  */
 import { z } from "zod";
 import { compareIds, getExecutionOrder } from "@/features/workflows/engine/order";
-import { ENGINE_MAX_AGENT_NODES } from "@/features/workflows/engine/types";
+import {
+    ENGINE_MAX_AGENT_NODES,
+    ENGINE_MAX_TEXT_LENGTH,
+} from "@/features/workflows/engine/types";
 import {
     conditionHandles,
     type AgentNodeConfig,
@@ -15,6 +18,8 @@ import {
     type WorkflowNode,
 } from "@/features/workflows/workflows-data";
 import {
+    UNSUPPORTED_TEXT_MESSAGE,
+    isStorableText,
     nodeConfigFields,
     workflowDefinitionSchema,
 } from "@/features/workflows/workflows-schema";
@@ -215,4 +220,24 @@ export function checkReadiness(definition: unknown): Readiness {
         ).map((id) => runnable.get(id) as RunnableNode),
         edges,
     };
+}
+
+/**
+ * Why a run input cannot be used, or null if it can. The one rule for every
+ * caller, so that a run is never started with an input the engine refuses.
+ */
+export function checkRunInput(input: unknown): ReadinessIssue | null {
+    if (typeof input !== "string") {
+        return { code: "invalid_input", message: "The input must be text." };
+    }
+    if (input.length > ENGINE_MAX_TEXT_LENGTH) {
+        return {
+            code: "input_too_long",
+            message: `The input must be ${ENGINE_MAX_TEXT_LENGTH} characters or fewer.`,
+        };
+    }
+    if (!isStorableText(input)) {
+        return { code: "invalid_input", message: UNSUPPORTED_TEXT_MESSAGE };
+    }
+    return null;
 }
