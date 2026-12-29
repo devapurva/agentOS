@@ -4,11 +4,13 @@ import { useRef } from "react";
 import { Menu, Search } from "lucide-react";
 import { AccountMenu } from "@/components/shared/account-menu";
 import { NotificationPopover } from "@/components/shared/notification-popover";
+import type { NotificationState } from "@/features/activity/notifications-data";
 import type { AccountIdentity } from "@/types/auth";
 
 type AppHeaderProps = {
     activePage: string;
     identity: AccountIdentity;
+    notifications: NotificationState;
     mobileNavigationOpen: boolean;
     onOpenMobileNavigation: () => void;
     searchOpen: boolean;
@@ -30,6 +32,7 @@ type AppHeaderProps = {
 export function AppHeader({
     activePage,
     identity,
+    notifications,
     mobileNavigationOpen,
     onOpenMobileNavigation,
     searchOpen,
@@ -91,6 +94,8 @@ export function AppHeader({
                     </kbd>
                 </button>
                 <NotificationPopover
+                    key={identity.userId ?? "signed-out"}
+                    initialState={notifications}
                     open={noticeOpen}
                     onToggle={onToggleNotice}
                     onClose={onCloseNotice}

@@ -2,6 +2,7 @@ import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { AppShell } from "@/components/layout/app-shell";
+import { loadNotificationState } from "@/features/activity/notifications-service";
 import { AgentsProvider } from "@/features/agents/agents-context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -65,9 +66,12 @@ async function DashboardRouteGuard({ children }: DashboardLayoutProps) {
         email: user.email ?? null,
     };
 
+    // Never throws: a failed load becomes an explicit error state.
+    const notifications = await loadNotificationState(supabase);
+
     return (
         <AgentsProvider>
-            <AppShell identity={identity}>{children}</AppShell>
+            <AppShell identity={identity} notifications={notifications}>{children}</AppShell>
         </AgentsProvider>
     );
 }
