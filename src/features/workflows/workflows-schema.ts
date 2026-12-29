@@ -26,12 +26,13 @@ export const UNSUPPORTED_TEXT_MESSAGE =
 // the u flag, \p{Surrogate} matches only unpaired ones, so emoji still pass.
 const UNSTORABLE_CHARACTER = /[\0\p{Surrogate}]/u;
 
+export function isStorableText(value: string) {
+    return !UNSTORABLE_CHARACTER.test(value);
+}
+
 const storableString = z
     .string()
-    .refine(
-        (value) => !UNSTORABLE_CHARACTER.test(value),
-        UNSUPPORTED_TEXT_MESSAGE,
-    );
+    .refine(isStorableText, UNSUPPORTED_TEXT_MESSAGE);
 
 const elementId = storableString.min(1).max(WORKFLOW_ID_MAX_LENGTH);
 
