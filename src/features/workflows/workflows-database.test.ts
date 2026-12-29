@@ -9,6 +9,17 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+    workflowEventSchema,
+    type WorkflowEvent,
+} from "@/features/workflows/engine/events";
+import { replayEvents } from "@/features/workflows/engine/replay";
+import * as engine from "@/features/workflows/engine/test-helpers";
+import { ENGINE_MAX_TEXT_LENGTH } from "@/features/workflows/engine/types";
+import {
+    WORKFLOW_ID_MAX_LENGTH,
+    WORKFLOW_MAX_NODES,
+} from "@/features/workflows/workflows-data";
+import {
     createWorkflow,
     getWorkflow,
     updateWorkflow,
@@ -30,6 +41,7 @@ const earlierMigrations = [
 const workflowMigrations = [
     "20261230000000_workflows.sql",
     "20261231000000_workflow_node_config.sql",
+    "20270101000000_workflow_runs.sql",
 ];
 const migrations = [...earlierMigrations, ...workflowMigrations];
 
@@ -745,6 +757,1144 @@ describe("repository saves against the database", () => {
     });
 });
 
+type StoredEvent = {
+    run_id: string;
+    seq: number;
+    type: string;
+    node_id: string | null;
+    payload: unknown;
+    created_at: Date;
+};
+
+/** The engine event a stored row stands for. */
+const restore = (row: StoredEvent) => ({
+    runId: row.run_id,
+    seq: row.seq,
+    timestamp: row.created_at.toISOString(),
+    type: row.type,
+    ...(row.node_id === null ? {} : { nodeId: row.node_id }),
+    payload: row.payload,
+});
+
+type Started = { run_id: string; status: string; created: boolean };
+
+/** The run functions as called by one user, or by anon when the ID is null. */
+function runsApi(userId: string | null, database = db) {
+    const call = <T>(sql: string, params: unknown[]) =>
+        as(
+            userId,
+            async () => (await database.query<T>(sql, params)).rows[0],
+            database,
+        );
+    const status = (sql: string, params: unknown[]) =>
+        call<{ status: string }>(`select ${sql} as status`, params).then(
+            (row) => row.status,
+        );
+    return {
+        start: (
+            workflowId: string,
+            key: string = crypto.randomUUID(),
+            revision = 1,
+            input = "hi",
+        ) =>
+            call<Started>(
+                "select * from public.start_workflow_run($1, $2, $3, $4)",
+                [workflowId, revision, input, key],
+            ),
+        append: (runId: string, event: unknown) =>
+            status(
+                "public.append_workflow_run_event($1, $2::text::jsonb)",
+                [runId, JSON.stringify(event)],
+            ),
+        cancel: (runId: string) =>
+            status("public.request_workflow_run_cancel($1)", [runId]),
+        interrupt: (runId: string) =>
+            status("public.mark_workflow_run_interrupted($1)", [runId]),
+    };
+}
+
+const newWorkflow = async (definition: unknown = engine.linear) =>
+    (await insert(OWNER, definition, "Triage")).rows[0].id;
+
+const readRun = async (id: string) =>
+    (
+        await db.query<Record<string, unknown>>(
+            "select * from public.workflow_runs where id = $1",
+            [id],
+        )
+    ).rows[0];
+
+const readEvents = async (id: string) =>
+    (
+        await db.query<StoredEvent>(
+            "select * from public.workflow_run_events where run_id = $1 order by seq",
+            [id],
+        )
+    ).rows;
+
+const INVALID_AUTHORIZATION = "28000";
+const NOT_FOUND = "P0002";
+const NOT_READY = "55000";
+const UNIQUE_VIOLATION = "23505";
+const OUT_OF_SEQUENCE = "22023";
+const LIMIT_EXCEEDED = "54000";
+const DENIED = "42501";
+
+const owner = runsApi(OWNER);
+const other = runsApi(OTHER);
+const anon = runsApi(null);
+
+const startRun = async (workflowId?: string) =>
+    (await owner.start(workflowId ?? (await newWorkflow()))).run_id;
+
+/** Hand-written events, for histories the engine would not produce. */
+const makeEvent = (
+    runId: string,
+    seq: number,
+    type: string,
+    payload: unknown,
+    extra = {},
+) => ({
+    runId,
+    seq,
+    timestamp: "2026-01-01T00:00:00.123Z",
+    type,
+    payload,
+    ...extra,
+});
+const started = (runId: string, seq = 1) =>
+    makeEvent(runId, seq, "run.started", { input: "hi", nodeIds: ["a"] });
+const nodeStarted = (runId: string, seq: number, input = "x") =>
+    makeEvent(runId, seq, "node.started", { input }, { nodeId: "a" });
+const succeeded = (runId: string, seq: number) =>
+    makeEvent(runId, seq, "run.succeeded", {
+        outputs: [{ nodeId: "a", output: "x" }],
+    });
+const failed = (
+    runId: string,
+    seq: number,
+    code: string,
+    message = `Message of ${code}`,
+) =>
+    makeEvent(runId, seq, "run.failed", {
+        nodeId: "a",
+        error: { code, message },
+    });
+
+// Control characters take the most room in stored JSON: six bytes a unit.
+const WORST_CASE_TEXT = "\u0001";
+
+/**
+ * The largest run.succeeded the engine can emit: an output for every node but
+ * the input, each at the length limit, with node IDs at theirs.
+ */
+const maximumSucceeded = (runId: string, seq = WORKFLOW_MAX_EVENTS) =>
+    makeEvent(runId, seq, "run.succeeded", {
+        outputs: Array.from({ length: WORKFLOW_MAX_NODES - 1 }, (_, i) => ({
+            // Distinct, and every character the worst case.
+            nodeId: `${String.fromCharCode(0x0e + (i % 18), 0x0e + Math.floor(i / 18))}${WORST_CASE_TEXT.repeat(WORKFLOW_ID_MAX_LENGTH - 2)}`,
+            output: WORST_CASE_TEXT.repeat(ENGINE_MAX_TEXT_LENGTH),
+        })),
+    }) as {
+        payload: { outputs: { nodeId: string; output: string }[] };
+    } & ReturnType<typeof makeEvent>;
+
+const TOTAL_LIMIT = 24 * 1024 * 1024;
+const WORKFLOW_MAX_EVENTS = 1 + 2 * WORKFLOW_MAX_NODES + 1;
+// The values stated in the migration, which the tests below derive again.
+const migrationConstant = (name: string) =>
+    Number(
+        new RegExp(`${name} constant integer := (\\d+);`).exec(
+            readMigration("20270101000000_workflow_runs.sql"),
+        )?.[1],
+    );
+const TERMINAL_RESERVE = migrationConstant("terminal_reserve");
+const SKIPPED_MAX = migrationConstant("skipped_max");
+
+const setTotal = (runId: string, total: number) =>
+    db.query(
+        "update public.workflow_runs set event_bytes = $2 where id = $1",
+        [runId, total],
+    );
+
+describe("starting workflow runs", () => {
+    it("snapshots the saved workflow", async () => {
+        const workflowId = await newWorkflow();
+        const key = crypto.randomUUID();
+        const run = await owner.start(workflowId, key);
+
+        expect(run).toEqual({
+            run_id: expect.any(String),
+            status: "running",
+            created: true,
+        });
+        expect(await readRun(run.run_id)).toMatchObject({
+            user_id: OWNER,
+            workflow_id: workflowId,
+            workflow_name: "Triage",
+            workflow_revision: 1,
+            definition: engine.linear,
+            input: "hi",
+            status: "running",
+            outputs: null,
+            error_code: null,
+            error_message: null,
+            idempotency_key: key,
+            cancel_requested_at: null,
+            last_seq: 0,
+            event_bytes: 0,
+            completed_at: null,
+        });
+    });
+
+    it("returns the original run for a repeated key", async () => {
+        const workflowId = await newWorkflow();
+        const key = crypto.randomUUID();
+        const { run_id } = await owner.start(workflowId, key);
+        const repeated = { run_id, status: "running", created: false };
+
+        expect(await owner.start(workflowId, key)).toEqual(repeated);
+
+        // Also after the run ended and the workflow was edited or deleted.
+        await owner.append(run_id, started(run_id));
+        await owner.append(run_id, succeeded(run_id, 2));
+        await db.query(
+            "update public.workflows set revision = 2 where id = $1",
+            [workflowId],
+        );
+        const ended = { ...repeated, status: "succeeded" };
+        expect(await owner.start(workflowId, key)).toEqual(ended);
+        await db.query("delete from public.workflows where id = $1", [
+            workflowId,
+        ]);
+        expect(await owner.start(workflowId, key)).toEqual(ended);
+    });
+
+    it("scopes keys to the user", async () => {
+        const key = crypto.randomUUID();
+        const own = await owner.start(await newWorkflow(), key);
+        const theirs = (await insert(OTHER, engine.linear)).rows[0].id;
+        const run = await other.start(theirs, key);
+
+        expect(run.created).toBe(true);
+        expect(run.run_id).not.toBe(own.run_id);
+    });
+
+    it("refuses missing, foreign and stale workflows", async () => {
+        const workflowId = await newWorkflow();
+
+        expect(await outcome(other.start(workflowId))).toBe(NOT_FOUND);
+        expect(await outcome(owner.start(crypto.randomUUID()))).toBe(NOT_FOUND);
+        expect(await outcome(owner.start(workflowId, undefined, 2))).toBe(
+            NOT_READY,
+        );
+    });
+
+    it("limits the input", async () => {
+        const start = async (length: number) =>
+            outcome(
+                owner.start(
+                    await newWorkflow(),
+                    undefined,
+                    1,
+                    "a".repeat(length),
+                ),
+            );
+
+        expect(await start(16_000)).toBe("ok");
+        expect(await start(16_001)).toBe(CHECK_VIOLATION);
+    });
+
+    it("allows one running run per workflow, and any number in turn", async () => {
+        const workflowId = await newWorkflow();
+        for (let i = 0; i < 3; i += 1) {
+            const runId = await startRun(workflowId);
+            expect(await outcome(owner.start(workflowId))).toBe(
+                UNIQUE_VIOLATION,
+            );
+            await owner.append(runId, started(runId));
+            await owner.append(runId, succeeded(runId, 2));
+        }
+        // Another workflow is not affected by a running one.
+        await startRun(workflowId);
+        expect(await outcome(startRun())).toBe("ok");
+    });
+
+    it("keeps a run and its events when the workflow is deleted", async () => {
+        const workflowId = await newWorkflow();
+        const runId = await startRun(workflowId);
+        await owner.append(runId, started(runId));
+        const before = await readRun(runId);
+
+        const deleted = await as(OWNER, () =>
+            db.query("delete from public.workflows where id = $1", [workflowId]),
+        );
+        expect(deleted.affectedRows).toBe(1);
+
+        expect(await readRun(runId)).toEqual({ ...before, workflow_id: null });
+        // The run can still finish.
+        expect(await owner.append(runId, succeeded(runId, 2))).toBe("succeeded");
+        expect(await readEvents(runId)).toHaveLength(2);
+    });
+
+    it("deletes a user's runs and events with the user", async () => {
+        const user = crypto.randomUUID();
+        await db.query("insert into auth.users (id) values ($1)", [user]);
+        const workflowId = (await insert(user, engine.linear)).rows[0].id;
+        const api = runsApi(user);
+        const { run_id } = await api.start(workflowId);
+        await api.append(run_id, started(run_id));
+
+        await db.query("delete from auth.users where id = $1", [user]);
+
+        expect(await readRun(run_id)).toBeUndefined();
+        expect(await readEvents(run_id)).toEqual([]);
+    });
+});
+
+describe("workflow run constraints", () => {
+    it.each<[string, string]>([
+        ["an unknown status", "status = 'queued'"],
+        ["success without outputs", "status = 'succeeded', completed_at = now()"],
+        ["failure without an error", "status = 'failed', completed_at = now()"],
+        ["an ended run without an end", "status = 'failed', error_code = 'X', error_message = 'x'"],
+        ["a cancellation nobody asked for", "status = 'cancelled', completed_at = now(), error_code = 'RUN_CANCELLED', error_message = 'x'"],
+        ["a cancellation with another error", "status = 'cancelled', cancel_requested_at = now(), completed_at = now(), error_code = 'RUN_TIMEOUT', error_message = 'x'"],
+        ["an end on a running run", "completed_at = now()"],
+        ["an end before the start", "status = 'failed', completed_at = '2000-01-01Z', error_code = 'X', error_message = 'x'"],
+        ["an empty name", "workflow_name = ' '"],
+        ["a negative revision", "workflow_revision = -1"],
+        ["a negative sequence", "last_seq = -1"],
+        ["too many events", "last_seq = 403"],
+        ["too much event data", "event_bytes = 25165825"],
+    ])("reject %s, even from the table owner", async (_case, set) => {
+        const runId = await startRun();
+        expect(
+            await outcome(
+                db.query(`update public.workflow_runs set ${set} where id = $1`, [
+                    runId,
+                ]),
+            ),
+        ).toBe(CHECK_VIOLATION);
+    });
+});
+
+describe("workflow run events", () => {
+    /** Runs the engine with every event stored, as an orchestrator would. */
+    async function execute(options: Parameters<typeof engine.run>[0] = {}) {
+        const runId = await startRun(
+            await newWorkflow(options.definition ?? engine.linear),
+        );
+        const events: WorkflowEvent[] = [];
+        const statuses: string[] = [];
+        const { result } = await engine.run({
+            ...options,
+            runId,
+            onEvent: async (event) => {
+                events.push(event);
+                statuses.push(await owner.append(runId, event));
+            },
+        });
+        return { runId, events, statuses, result };
+    }
+
+    it.each<[string, Parameters<typeof engine.run>[0]]>([
+        ["a successful run", {}],
+        ["skipped branches", { definition: engine.branching }],
+        [
+            "a failed run",
+            {
+                handlers: {
+                    ...engine.fakeHandlers(),
+                    agent: async () => {
+                        throw new Error("secret");
+                    },
+                },
+            },
+        ],
+        [
+            "token usage and unusual text",
+            {
+                input: '😀 "quoted" \\ \n\u2028\u0001',
+                now: () => new Date("2026-02-28T23:59:59.007Z"),
+                handlers: {
+                    ...engine.fakeHandlers(),
+                    agent: async ({ input }) => ({
+                        output: input,
+                        usage: {
+                            inputTokens: 1,
+                            outputTokens: null,
+                            totalTokens: 0,
+                        },
+                    }),
+                },
+            },
+        ],
+    ])("restore %s exactly", async (_case, options) => {
+        const { runId, events, statuses, result } = await execute(options);
+        const restored = (await readEvents(runId)).map(restore);
+
+        expect(restored).toEqual(events);
+        expect(replayEvents(restored)).toEqual(replayEvents(events));
+
+        const run = await readRun(runId);
+        expect(statuses.at(-1)).toBe(result.status);
+        expect(new Set(statuses.slice(0, -1))).toEqual(new Set(["running"]));
+        expect(run).toMatchObject({
+            status: result.status,
+            last_seq: events.length,
+            completed_at: run.heartbeat_at,
+        });
+        const { rows } = await db.query(
+            `select sum(octet_length(event::text))::int as bytes
+             from unnest($1::text[]::jsonb[]) as event`,
+            [events.map((event) => JSON.stringify(event))],
+        );
+        expect(rows).toEqual([{ bytes: run.event_bytes }]);
+        if (result.status === "succeeded") {
+            expect(run).toMatchObject({
+                outputs: result.outputs,
+                error_code: null,
+                error_message: null,
+            });
+        } else {
+            expect(run).toMatchObject({
+                outputs: null,
+                error_code: "NODE_FAILED",
+                error_message: "The node could not be completed.",
+            });
+        }
+    });
+
+    it("must arrive exactly in sequence", async () => {
+        const runId = await startRun();
+        const append = (event: unknown) => outcome(owner.append(runId, event));
+
+        expect(await append(nodeStarted(runId, 1))).toBe(OUT_OF_SEQUENCE);
+        expect(await append(started(runId, 2))).toBe(OUT_OF_SEQUENCE);
+        expect(await append(started(runId))).toBe("ok");
+        expect(await append(started(runId))).toBe(OUT_OF_SEQUENCE);
+        expect(await append(started(runId, 2))).toBe(OUT_OF_SEQUENCE);
+        expect(await append(nodeStarted(runId, 3))).toBe(OUT_OF_SEQUENCE);
+        expect(await append(nodeStarted(runId, 2))).toBe("ok");
+        expect(await append(nodeStarted(runId, 1))).toBe(OUT_OF_SEQUENCE);
+
+        expect((await readRun(runId)).last_seq).toBe(2);
+        expect((await readEvents(runId)).map(({ seq }) => seq)).toEqual([1, 2]);
+    });
+
+    it("are stored together with the run's progress or not at all", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await db.query(
+            "update public.workflow_runs set heartbeat_at = '2000-01-01Z' where id = $1",
+            [runId],
+        );
+        const before = await readRun(runId);
+
+        // Fails the last statement of the function, after the insert.
+        await db.exec(`
+            create function public.fail_update() returns trigger
+                language plpgsql as $$ begin raise exception 'no'; end $$;
+            create trigger fail_update before update on public.workflow_runs
+                for each row execute function public.fail_update();
+        `);
+        try {
+            expect(await outcome(owner.append(runId, succeeded(runId, 2)))).toBe(
+                "P0001",
+            );
+        } finally {
+            await db.exec("drop function public.fail_update() cascade");
+        }
+        expect(await readRun(runId)).toEqual(before);
+        expect(await readEvents(runId)).toHaveLength(1);
+
+        expect(await owner.append(runId, nodeStarted(runId, 2))).toBe("running");
+        const after = await readRun(runId);
+        expect(after.last_seq).toBe(2);
+        expect(after.heartbeat_at).not.toEqual(before.heartbeat_at);
+    });
+
+    it("belong to a run of the caller", async () => {
+        const runId = await startRun();
+
+        expect(await outcome(other.append(runId, started(runId)))).toBe(
+            NOT_FOUND,
+        );
+        expect(
+            await outcome(owner.append(runId, started(crypto.randomUUID()))),
+        ).toBe(CHECK_VIOLATION);
+        // The owner column cannot disagree with the run, even for the table owner.
+        expect(
+            await outcome(
+                db.query(
+                    `insert into public.workflow_run_events
+                     values ($1, $2, 1, 'run.started', null, '{}', now())`,
+                    [runId, OTHER],
+                ),
+            ),
+        ).toBe("23503");
+        expect(await readEvents(runId)).toEqual([]);
+    });
+
+    it.each(["succeeded", "failed"])(
+        "are refused after a run has %s",
+        async (status) => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            await owner.append(
+                runId,
+                status === "succeeded"
+                    ? succeeded(runId, 2)
+                    : failed(runId, 2, "NODE_FAILED"),
+            );
+            const before = await readRun(runId);
+            expect(before.status).toBe(status);
+
+            for (const event of [
+                nodeStarted(runId, 3),
+                succeeded(runId, 3),
+                failed(runId, 3, "RUN_CANCELLED"),
+            ]) {
+                expect(await outcome(owner.append(runId, event))).toBe(
+                    NOT_READY,
+                );
+            }
+            expect(await readRun(runId)).toEqual(before);
+        },
+    );
+
+    /** input -> tools -> output, with every node succeeding. */
+    const chain = (length: number) => {
+        const ids = Array.from({ length }, (_, i) => `n${1000 + i}`);
+        return engine.configured(
+            engine.definition(
+                ids.map((id, i) =>
+                    engine.node(
+                        id,
+                        i === 0 ? "input" : i === length - 1 ? "output" : "tool",
+                    ),
+                ),
+                ids.slice(1).map((id, i) => engine.edge(ids[i], id)),
+            ),
+            Object.fromEntries(
+                ids.slice(1, -1).map((id) => [id, { toolId: "uppercase" }]),
+            ),
+        );
+    };
+
+    it("are limited to 402 per run, which a 200-node workflow needs", async () => {
+        const { events, statuses, runId } = await execute({
+            definition: chain(200),
+        });
+        expect(events).toHaveLength(402);
+        expect(events.at(-1)).toMatchObject({ type: "run.succeeded", seq: 402 });
+        expect(statuses.at(-1)).toBe("succeeded");
+        expect(await readRun(runId)).toMatchObject({
+            status: "succeeded",
+            last_seq: 402,
+        });
+        expect(await readEvents(runId)).toHaveLength(402);
+        expect(replayEvents((await readEvents(runId)).map(restore)).status).toBe(
+            "succeeded",
+        );
+
+        // One more is refused, by the function and by the table.
+        const extra = await startRun();
+        await owner.append(extra, started(extra));
+        await db.query(
+            "update public.workflow_runs set last_seq = 402 where id = $1",
+            [extra],
+        );
+        expect(await outcome(owner.append(extra, nodeStarted(extra, 403)))).toBe(
+            LIMIT_EXCEEDED,
+        );
+        expect(
+            await outcome(
+                db.query(
+                    `insert into public.workflow_run_events
+                     values ($1, $2, 403, 'run.started', null, '{}', now())`,
+                    [extra, OWNER],
+                ),
+            ),
+        ).toBe(CHECK_VIOLATION);
+        expect(await readEvents(extra)).toHaveLength(1);
+    }, 60_000);
+
+    it("keeps the run's progress when an event is refused for its size", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await setTotal(runId, TOTAL_LIMIT - TERMINAL_RESERVE);
+        const before = await readRun(runId);
+
+        expect(await outcome(owner.append(runId, nodeStarted(runId, 2)))).toBe(
+            LIMIT_EXCEEDED,
+        );
+        expect(await readRun(runId)).toEqual(before);
+        expect(await readEvents(runId)).toHaveLength(1);
+    });
+
+    describe("within the byte limit", () => {
+        const eventBytes = async (value: unknown) =>
+            (
+                await db.query<{ bytes: number }>(
+                    "select octet_length($1::text::jsonb::text) as bytes",
+                    [JSON.stringify(value)],
+                )
+            ).rows[0].bytes;
+        /** A run that has recorded run.started, and has `total` bytes. */
+        const runWith = async (total: number) => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            await setTotal(runId, total);
+            return runId;
+        };
+        const unusable = TOTAL_LIMIT - TERMINAL_RESERVE;
+
+        it("derives the reservation from the engine's limits", async () => {
+            const runId = crypto.randomUUID();
+            const maximum = maximumSucceeded(runId);
+
+            expect(workflowEventSchema.safeParse(maximum).success).toBe(true);
+            expect(maximum.payload.outputs).toHaveLength(WORKFLOW_MAX_NODES - 1);
+            expect(await eventBytes(maximum)).toBe(TERMINAL_RESERVE);
+            expect(
+                (WORKFLOW_MAX_NODES - 1) *
+                    (ENGINE_MAX_TEXT_LENGTH * 6 +
+                        WORKFLOW_ID_MAX_LENGTH * 6 +
+                        28) +
+                    (WORKFLOW_MAX_NODES - 2) * 2 +
+                    155,
+            ).toBe(TERMINAL_RESERVE);
+            // The bound on one skip, which a failure needs room for.
+            const skip = makeEvent(
+                runId,
+                402,
+                "node.skipped",
+                { reason: "branch_not_taken" },
+                { nodeId: "\u0001".repeat(WORKFLOW_ID_MAX_LENGTH) },
+            );
+            expect(workflowEventSchema.safeParse(skip).success).toBe(true);
+            expect(await eventBytes(skip)).toBe(SKIPPED_MAX);
+            expect(TERMINAL_RESERVE).toBeLessThan(TOTAL_LIMIT);
+        });
+
+        it("keeps room for the largest success", async () => {
+            const runId = await runWith(unusable);
+            // With the sequence number it has at the largest workflow.
+            const maximum = maximumSucceeded(runId, 2);
+            const size = await eventBytes(maximum);
+            expect(size).toBeLessThanOrEqual(TERMINAL_RESERVE);
+
+            // Nothing else may use what is reserved.
+            for (const event of [
+                nodeStarted(runId, 2),
+                makeEvent(runId, 2, "node.completed", { output: "" }, { nodeId: "a" }),
+                makeEvent(
+                    runId,
+                    2,
+                    "node.skipped",
+                    { reason: "branch_not_taken" },
+                    { nodeId: "a" },
+                ),
+            ]) {
+                expect(await outcome(owner.append(runId, event))).toBe(
+                    LIMIT_EXCEEDED,
+                );
+            }
+            expect(await owner.append(runId, maximum)).toBe("succeeded");
+
+            const run = await readRun(runId);
+            expect(run).toMatchObject({
+                status: "succeeded",
+                last_seq: 2,
+                event_bytes: unusable + size,
+            });
+            expect(run.event_bytes).toBeLessThanOrEqual(TOTAL_LIMIT);
+        }, 60_000);
+
+        it("lets non-terminal events use everything else", async () => {
+            const large = nodeStarted(
+                "00000000-0000-4000-8000-000000000000",
+                2,
+                "é".repeat(1024 * 1024),
+            );
+            const bytes = await eventBytes(large);
+            // Bytes, not characters.
+            expect(bytes).toBeGreaterThan(2 * 1024 * 1024);
+
+            const refused = await runWith(unusable - bytes + 1);
+            expect(
+                await outcome(
+                    owner.append(refused, { ...large, runId: refused }),
+                ),
+            ).toBe(LIMIT_EXCEEDED);
+            expect(await readEvents(refused)).toHaveLength(1);
+
+            const fits = await runWith(unusable - bytes);
+            expect(
+                await owner.append(fits, { ...large, runId: fits }),
+            ).toBe("running");
+            expect((await readRun(fits)).event_bytes).toBe(unusable);
+            // The largest success still fits after it.
+            const last = maximumSucceeded(fits, 3);
+            expect(await owner.append(fits, last)).toBe("succeeded");
+            expect((await readRun(fits)).event_bytes).toBe(
+                unusable + (await eventBytes(last)),
+            );
+            expect((await readRun(fits)).event_bytes).toBeLessThanOrEqual(
+                TOTAL_LIMIT,
+            );
+        }, 60_000);
+
+        it("never stores more than the limit", async () => {
+            const runId = await runWith(unusable);
+            // Smaller terminal events leave the rest unused.
+            expect(await owner.append(runId, succeeded(runId, 2))).toBe(
+                "succeeded",
+            );
+            const total = (await readRun(runId)).event_bytes as number;
+            expect(total).toBeLessThan(TOTAL_LIMIT);
+
+            // The table refuses a total above the limit, whatever wrote it.
+            expect(
+                await outcome(setTotal(runId, TOTAL_LIMIT + 1)),
+            ).toBe(CHECK_VIOLATION);
+        });
+
+        it("refuses a terminal event larger than the reservation", async () => {
+            const oversizedSuccess = async () => {
+                const runId = await runWith(0);
+                const event = maximumSucceeded(runId, 2);
+                // Six bytes over the engine's limit for the first output.
+                event.payload.outputs[0].output += "\u0001";
+                return { runId, event };
+            };
+            const { runId, event } = await oversizedSuccess();
+            expect(workflowEventSchema.safeParse(event).success).toBe(true);
+            expect(await eventBytes(event)).toBeGreaterThan(TERMINAL_RESERVE);
+            expect(await outcome(owner.append(runId, event))).toBe(
+                LIMIT_EXCEEDED,
+            );
+
+            const failure = await runWith(0);
+            expect(
+                await outcome(
+                    owner.append(
+                        failure,
+                        failed(
+                            failure,
+                            2,
+                            "X",
+                            "\u0001".repeat(
+                                Math.ceil(TERMINAL_RESERVE / 6) + 1,
+                            ),
+                        ),
+                    ),
+                ),
+            ).toBe(LIMIT_EXCEEDED);
+
+            for (const id of [runId, failure]) {
+                expect(await readRun(id)).toMatchObject({
+                    status: "running",
+                    last_seq: 1,
+                });
+                expect(await readEvents(id)).toHaveLength(1);
+            }
+        }, 60_000);
+
+        it("keeps room to end a failed run", async () => {
+            const skips = WORKFLOW_MAX_NODES - 1;
+            const failure = (runId: string) =>
+                makeEvent(
+                    runId,
+                    2,
+                    "node.failed",
+                    { error: { code: "X", message: "m" } },
+                    { nodeId: "a" },
+                );
+            const size = await eventBytes(failure(crypto.randomUUID()));
+            // What node.failed leaves room for: itself again, and the skips.
+            const room = size + skips * SKIPPED_MAX;
+
+            // One byte too many for the room, so the failure is not accepted.
+            const tooLate = await runWith(TOTAL_LIMIT - size - room + 1);
+            expect(
+                await outcome(owner.append(tooLate, failure(tooLate))),
+            ).toBe(LIMIT_EXCEEDED);
+
+            // The least that can still end: the whole room is used by the
+            // events that follow, and the total reaches the limit but not more.
+            const runId = await runWith(TOTAL_LIMIT - size - room);
+            expect(await owner.append(runId, failure(runId))).toBe("running");
+            for (let i = 0; i < skips; i += 1) {
+                const skip = makeEvent(
+                    runId,
+                    3 + i,
+                    "node.skipped",
+                    { reason: "run_failed" },
+                    { nodeId: "\u0001".repeat(WORKFLOW_ID_MAX_LENGTH) },
+                );
+                expect(await owner.append(runId, skip)).toBe("running");
+            }
+            const end = makeEvent(runId, 3 + skips, "run.failed", {
+                nodeId: "a",
+                error: { code: "X", message: "m" },
+            });
+            expect(await owner.append(runId, end)).toBe("failed");
+            expect((await readRun(runId)).event_bytes).toBeLessThanOrEqual(
+                TOTAL_LIMIT,
+            );
+        });
+
+        it("ends a failure when the other events used all they could", async () => {
+            const runId = await runWith(unusable);
+            expect(
+                await owner.append(
+                    runId,
+                    makeEvent(
+                        runId,
+                        2,
+                        "node.failed",
+                        { error: { code: "RUN_TIMEOUT", message: "m" } },
+                        { nodeId: "a" },
+                    ),
+                ),
+            ).toBe("running");
+            expect(
+                await owner.append(
+                    runId,
+                    failed(runId, 3, "RUN_TIMEOUT"),
+                ),
+            ).toBe("failed");
+        });
+    });
+});
+
+describe("event validation agrees with workflowEventSchema", () => {
+    const at = { nodeId: "a" };
+    const event = (type: string, payload: unknown, extra = {}) =>
+        makeEvent("r", 1, type, payload, extra);
+    const usage = { inputTokens: 1, outputTokens: 0, totalTokens: null };
+    const completed = (extra: object) =>
+        event("node.completed", { output: "x", ...extra }, at);
+    const error = { code: "X", message: "m" };
+    const valid = started("r");
+    const without = (key: string) =>
+        Object.fromEntries(Object.entries(valid).filter(([k]) => k !== key));
+
+    it.each<[string, unknown, boolean]>([
+        ["run.started", valid, true],
+        ["no nodes", event("run.started", { input: "", nodeIds: [] }), false],
+        ["an empty node ID in the order", event("run.started", { input: "", nodeIds: [""] }), false],
+        ["a numeric node ID in the order", event("run.started", { input: "", nodeIds: [1] }), false],
+        ["node IDs that are not a list", event("run.started", { input: "", nodeIds: "a" }), false],
+        ["a missing input", event("run.started", { nodeIds: ["a"] }), false],
+        ["a node ID on a run event", { ...valid, nodeId: "a" }, false],
+        ["node.started", event("node.started", { input: "" }, at), true],
+        ["a null input", event("node.started", { input: null }, at), false],
+        ["an unknown payload key", event("node.started", { input: "", x: 1 }, at), false],
+        ["a missing node ID", event("node.started", { input: "" }), false],
+        ["an empty node ID", event("node.started", { input: "" }, { nodeId: "" }), false],
+        ["a null node ID", event("node.started", { input: "" }, { nodeId: null }), false],
+        ["node.completed", completed({}), true],
+        ["a branch and usage", completed({ branch: "true", usage }), true],
+        ["null usage", completed({ usage: null }), true],
+        ["a boolean branch", completed({ branch: true }), false],
+        ["a null branch", completed({ branch: null }), false],
+        ["partial usage", completed({ usage: { inputTokens: 1 } }), false],
+        ["extra usage", completed({ usage: { ...usage, x: 1 } }), false],
+        ["negative usage", completed({ usage: { ...usage, inputTokens: -1 } }), false],
+        ["fractional usage", completed({ usage: { ...usage, inputTokens: 1.5 } }), false],
+        ["textual usage", completed({ usage: { ...usage, inputTokens: "1" } }), false],
+        ["the largest usage", completed({ usage: { ...usage, inputTokens: 2 ** 53 - 1 } }), true],
+        ["unsafe usage", completed({ usage: { ...usage, inputTokens: 2 ** 53 } }), false],
+        ["usage that is a list", completed({ usage: [] }), false],
+        ["a missing output", event("node.completed", {}, at), false],
+        ["node.failed", event("node.failed", { error }, at), true],
+        ["empty error text", event("node.failed", { error: { code: "", message: "" } }, at), true],
+        ["an error without a message", event("node.failed", { error: { code: "X" } }, at), false],
+        ["an error with a stack", event("node.failed", { error: { ...error, stack: "s" } }, at), false],
+        ["an error that is text", event("node.failed", { error: "X" }, at), false],
+        ["a node ID in a node failure's payload", event("node.failed", { error, nodeId: "a" }, at), false],
+        ["node.skipped", event("node.skipped", { reason: "run_failed" }, at), true],
+        ["an unknown reason", event("node.skipped", { reason: "x" }, at), false],
+        ["run.succeeded", succeeded("r", 1), true],
+        ["no outputs", event("run.succeeded", { outputs: [] }), false],
+        ["outputs that are not objects", event("run.succeeded", { outputs: ["a"] }), false],
+        ["an output without a node", event("run.succeeded", { outputs: [{ output: "x" }] }), false],
+        ["a numeric output", event("run.succeeded", { outputs: [{ nodeId: "a", output: 1 }] }), false],
+        ["run.failed", failed("r", 1, "X"), true],
+        ["a run failure without a node", event("run.failed", { error }), false],
+        ["a run failure without an error", event("run.failed", { nodeId: "a" }), false],
+        ["an unknown type", event("run.cancelled", { nodeId: "a", error }), false],
+        ["an unknown key", { ...valid, extra: 1 }, false],
+        ...["runId", "seq", "timestamp", "type", "payload"].map(
+            (key): [string, unknown, boolean] => [`no ${key}`, without(key), false],
+        ),
+        ["an empty run ID", { ...valid, runId: "" }, false],
+        ["seq 0", { ...valid, seq: 0 }, false],
+        ["a fractional seq", { ...valid, seq: 1.5 }, false],
+        ["a textual seq", { ...valid, seq: "1" }, false],
+        ["an offset timestamp", { ...valid, timestamp: "2026-01-01T00:00:00.000+01:00" }, false],
+        ["February 30", { ...valid, timestamp: "2026-02-30T00:00:00.000Z" }, false],
+        ["hour 24", { ...valid, timestamp: "2026-01-01T24:00:00.000Z" }, false],
+        ["second 60", { ...valid, timestamp: "2026-01-01T00:00:60.000Z" }, false],
+        ["a payload that is a list", { ...valid, payload: [] }, false],
+        ["a null payload", { ...valid, payload: null }, false],
+        ["a list", [], false],
+        ["JSON null", null, false],
+        ["text", "run.started", false],
+    ])("%s", async (_case, value, expected) => {
+        const { rows } = await db.query<{ ok: boolean }>(
+            "select public.workflow_run_event_is_valid($1::text::jsonb) as ok",
+            [JSON.stringify(value)],
+        );
+        expect({
+            sql: rows[0].ok,
+            zod: workflowEventSchema.safeParse(value).success,
+        }).toEqual({ sql: expected, zod: expected });
+    });
+
+    it("refuses a malformed event without a trace", async () => {
+        const runId = await startRun();
+        for (const malformed of [
+            null,
+            {},
+            { ...started(runId), extra: 1 },
+            // Valid for the schema, but it could not be restored exactly.
+            { ...started(runId), timestamp: "2026-01-01T00:00:00Z" },
+        ]) {
+            expect(await outcome(owner.append(runId, malformed))).toBe(
+                CHECK_VIOLATION,
+            );
+        }
+        // SQL NULL rather than JSON null.
+        const sqlNull = as(OWNER, () =>
+            db.query("select public.append_workflow_run_event($1, null)", [
+                runId,
+            ]),
+        );
+        expect(await outcome(sqlNull)).toBe(CHECK_VIOLATION);
+        expect((await readRun(runId)).last_seq).toBe(0);
+        expect(await readEvents(runId)).toEqual([]);
+    });
+});
+
+// PGlite has one connection, so these play out each order in which concurrent
+// requests can take the row lock, not the waiting itself.
+describe("cancelling workflow runs", () => {
+    const begin = async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        return runId;
+    };
+
+    it("records the first request and leaves the run running", async () => {
+        const runId = await begin();
+        expect(await owner.cancel(runId)).toBe("running");
+        const first = await readRun(runId);
+        expect(first).toMatchObject({
+            status: "running",
+            cancel_requested_at: expect.any(Date),
+        });
+
+        expect(await owner.cancel(runId)).toBe("running");
+        expect(await readRun(runId)).toEqual(first);
+        // The engine still records what it does until it stops.
+        expect(await owner.append(runId, nodeStarted(runId, 2))).toBe("running");
+    });
+
+    it.each<[string, boolean, string, string]>([
+        ["a requested cancellation", true, "RUN_CANCELLED", "cancelled"],
+        ["an abort nobody requested", false, "RUN_CANCELLED", "failed"],
+        ["a timeout", false, "RUN_TIMEOUT", "failed"],
+        ["a timeout after a request", true, "RUN_TIMEOUT", "failed"],
+        ["another failure after a request", true, "NODE_FAILED", "failed"],
+    ])("records %s", async (_case, requested, code, status) => {
+        const runId = await begin();
+        if (requested) await owner.cancel(runId);
+
+        expect(await owner.append(runId, failed(runId, 2, code))).toBe(status);
+        expect(await readRun(runId)).toMatchObject({
+            status,
+            outputs: null,
+            error_code: code,
+            error_message: `Message of ${code}`,
+        });
+        expect(
+            await outcome(owner.append(runId, succeeded(runId, 3))),
+        ).toBe(NOT_READY);
+    });
+
+    it("records a cancellation reported by the engine", async () => {
+        const runId = await startRun();
+        const controller = new AbortController();
+        const statuses: string[] = [];
+        await engine.run({
+            runId,
+            signal: controller.signal,
+            onEvent: async (event) => {
+                statuses.push(await owner.append(runId, event));
+                if (event.type === "node.started") {
+                    await owner.cancel(runId);
+                    controller.abort();
+                }
+            },
+        });
+
+        expect(statuses.at(-1)).toBe("cancelled");
+        const restored = (await readEvents(runId)).map(restore);
+        // The history keeps the engine's own account of it.
+        expect(replayEvents(restored).status).toBe("failed");
+    });
+
+    it("keeps a success, whichever request came first", async () => {
+        const requestFirst = await begin();
+        await owner.cancel(requestFirst);
+        expect(
+            await owner.append(requestFirst, succeeded(requestFirst, 2)),
+        ).toBe("succeeded");
+
+        const successFirst = await begin();
+        await owner.append(successFirst, succeeded(successFirst, 2));
+        const before = await readRun(successFirst);
+        expect(await owner.cancel(successFirst)).toBe("succeeded");
+        expect(await readRun(successFirst)).toEqual(before);
+        expect(before.cancel_requested_at).toBeNull();
+    });
+
+    it("is limited to the owner", async () => {
+        const runId = await begin();
+        expect(await outcome(other.cancel(runId))).toBe(NOT_FOUND);
+        expect((await readRun(runId)).cancel_requested_at).toBeNull();
+    });
+});
+
+describe("interrupted workflow runs", () => {
+    const silentFor = (runId: string, interval: string) =>
+        db.query(
+            `update public.workflow_runs
+             set heartbeat_at = clock_timestamp() - $2::interval where id = $1`,
+            [runId, interval],
+        );
+
+    it("can only be marked by the owner after 15 silent minutes", async () => {
+        const workflowId = await newWorkflow();
+        const runId = await startRun(workflowId);
+        expect(await owner.interrupt(runId)).toBe("running");
+        await silentFor(runId, "14 minutes 50 seconds");
+        expect(await owner.interrupt(runId)).toBe("running");
+
+        await silentFor(runId, "15 minutes 1 second");
+        expect(await outcome(other.interrupt(runId))).toBe(NOT_FOUND);
+        expect(await owner.interrupt(runId)).toBe("failed");
+        expect(await readRun(runId)).toMatchObject({
+            status: "failed",
+            error_code: "RUN_INTERRUPTED",
+        });
+
+        // A process that was only slow cannot continue, and the workflow is
+        // free to run again.
+        expect(await outcome(owner.append(runId, started(runId)))).toBe(
+            NOT_READY,
+        );
+        expect(await outcome(owner.start(workflowId))).toBe("ok");
+    });
+
+    it("do not include ended runs", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, succeeded(runId, 2));
+        await silentFor(runId, "1 day");
+        const before = await readRun(runId);
+
+        expect(await owner.interrupt(runId)).toBe("succeeded");
+        expect(await readRun(runId)).toEqual(before);
+    });
+});
+
+describe("access to workflow runs", () => {
+    const TABLES = ["public.workflow_runs", "public.workflow_run_events"];
+    let runId: string;
+
+    beforeAll(async () => {
+        runId = await startRun();
+        await owner.append(runId, started(runId));
+    });
+
+    it.each(TABLES)("shows %s to the owner only", async (table) => {
+        const count = async (user: string) =>
+            (
+                await as(user, () =>
+                    db.query(`select 1 from ${table} where user_id = $1`, [
+                        OWNER,
+                    ]),
+                )
+            ).rows.length;
+
+        expect(await count(OWNER)).toBeGreaterThan(0);
+        expect(await count(OTHER)).toBe(0);
+        expect(
+            await outcome(as(null, () => db.query(`select 1 from ${table}`))),
+        ).toBe(DENIED);
+    });
+
+    it.each(TABLES)("refuses direct writes to %s", async (table) => {
+        const { rows } = await db.query<{ enabled: boolean }>(
+            "select relrowsecurity as enabled from pg_class where oid = $1::regclass",
+            [table],
+        );
+        expect(rows).toEqual([{ enabled: true }]);
+
+        const name = table.replace("public.", "");
+        for (const user of [OWNER, null]) {
+            for (const sql of [
+                `insert into ${table} select * from ${table}`,
+                `insert into ${table} default values`,
+                `update ${table} set user_id = user_id`,
+                `delete from ${table}`,
+                `truncate ${table} cascade`,
+            ]) {
+                await expect(as(user, () => db.query(sql))).rejects.toMatchObject(
+                    {
+                        code: DENIED,
+                        message: `permission denied for table ${name}`,
+                    },
+                );
+            }
+        }
+    });
+
+    it("refuses callers who are not signed in", async () => {
+        for (const call of [
+            () => anon.start(crypto.randomUUID()),
+            () => anon.append(runId, nodeStarted(runId, 2)),
+            () => anon.cancel(runId),
+            () => anon.interrupt(runId),
+        ]) {
+            expect(await outcome(call())).toBe(DENIED);
+        }
+        // The authenticated role without a user, as from a malformed token.
+        await db.query("select set_config('request.jwt.claim.sub', '', false)");
+        await db.exec("set role authenticated");
+        try {
+            for (const sql of [
+                `public.start_workflow_run('${runId}', 1, '', '${runId}')`,
+                `public.append_workflow_run_event('${runId}', '{}')`,
+                `public.request_workflow_run_cancel('${runId}')`,
+                `public.mark_workflow_run_interrupted('${runId}')`,
+            ]) {
+                expect(await outcome(db.query(`select ${sql}`))).toBe(
+                    INVALID_AUTHORIZATION,
+                );
+            }
+        } finally {
+            await db.exec("reset role");
+        }
+    });
+});
+
 describe("workflows privileges", () => {
     // The worst case: a migration role other than the superuser, whose default
     // privileges hand every new table and function to everyone.
@@ -838,6 +1988,12 @@ describe("workflows privileges", () => {
         ["permissive defaults of another migration role", permissive],
     ])("are exactly the intended ones with %s", async (_case, database) => {
         expect(await privileges(database, "public.workflows")).toEqual(EXPECTED);
+        for (const table of ["workflow_runs", "workflow_run_events"]) {
+            expect(await privileges(database, `public.${table}`)).toEqual({
+                ...EXPECTED,
+                authenticated: ["SELECT"],
+            });
+        }
     });
 
     const VALIDATOR = "public.workflow_definition_is_valid(jsonb)";
@@ -867,6 +2023,83 @@ describe("workflows privileges", () => {
             ]);
         },
     );
+
+    const RUN_FUNCTIONS = [
+        "append_workflow_run_event",
+        "mark_workflow_run_interrupted",
+        "request_workflow_run_cancel",
+        "start_workflow_run",
+    ];
+
+    it.each<[string, PGlite]>([
+        ["no default table grants", db],
+        ["permissive defaults of another migration role", permissive],
+    ])("locks down the run functions with %s", async (_case, database) => {
+        // Found by name, so that a new or overloaded function shows up here.
+        const { rows } = await database.query<{
+            name: string;
+            signature: string;
+            definer: boolean;
+            config: string[];
+        }>(
+            `select proname as name, oid::regprocedure::text as signature,
+                    prosecdef as definer, proconfig as config
+             from pg_proc
+             where pronamespace = 'public'::regnamespace
+                 and proname like '%workflow_run%'
+             order by proname`,
+        );
+        expect(
+            rows.map(({ name, definer, config }) => ({ name, definer, config })),
+        ).toEqual([
+            ...RUN_FUNCTIONS.map((name) => ({
+                name,
+                definer: true,
+                config: ['search_path=""'],
+            })),
+            {
+                name: "workflow_run_event_is_valid",
+                definer: false,
+                config: ['search_path=""'],
+            },
+        ]);
+        for (const { name, signature } of rows) {
+            expect(await executors(database, signature)).toEqual(
+                RUN_FUNCTIONS.includes(name) ? ["authenticated"] : [],
+            );
+        }
+    });
+
+    it("supports runs when the functions' owner is not a superuser", async () => {
+        const { rows } = await permissive.query<{ id: string }>(
+            `insert into public.workflows (user_id, name, definition)
+             values ($1, 'W', $2::text::jsonb) returning id`,
+            [OWNER, JSON.stringify(engine.linear)],
+        );
+        const api = runsApi(OWNER, permissive);
+        const { run_id: runId } = await api.start(rows[0].id);
+
+        expect(await api.append(runId, started(runId))).toBe("running");
+        expect(await api.cancel(runId)).toBe("running");
+        expect(await api.interrupt(runId)).toBe("running");
+        expect(
+            await outcome(runsApi(OTHER, permissive).cancel(runId)),
+        ).toBe(NOT_FOUND);
+        await as(
+            OWNER,
+            () => permissive.query("delete from public.workflows"),
+            permissive,
+        );
+        expect(await api.append(runId, failed(runId, 2, "RUN_CANCELLED"))).toBe(
+            "cancelled",
+        );
+        const visible = await as(
+            OWNER,
+            () => permissive.query("select workflow_id from public.workflow_runs"),
+            permissive,
+        );
+        expect(visible.rows).toEqual([{ workflow_id: null }]);
+    });
 
     it("supports real writes under permissive defaults", async () => {
         const asUser = <T>(userId: string | null, run: () => Promise<T>) =>

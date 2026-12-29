@@ -94,7 +94,13 @@ The separate migration `supabase/migrations/20261222010000_create_profile_on_sig
 
 `supabase/migrations/20261230000000_workflows.sql` creates the `workflows` table used by the visual builder at `/workflows`, with owner-only RLS policies. It is not applied automatically: review it, then run it once in the Supabase SQL Editor. Until then, the Workflows pages show an error state. Workflows can be designed and saved, but not run yet.
 
-`npm run test:db` executes this migration against PGlite (PostgreSQL 17 compiled to WebAssembly, in memory; no Docker or Supabase project needed) and checks its constraints, triggers and RLS policies. It also runs as part of `npm test`. Supabase's `auth` schema and roles are stand-ins there, so it does not replace verification against a real Supabase database.
+`npm run test:db` executes the workflow migrations against PGlite (PostgreSQL 17 compiled to WebAssembly, in memory; no Docker or Supabase project needed) and checks their constraints, triggers, functions and RLS policies. It also runs as part of `npm test`. Supabase's `auth` schema and roles are stand-ins there, so it does not replace verification against a real Supabase database.
+
+### Workflow runs migration
+
+`supabase/migrations/20270101000000_workflow_runs.sql` creates `workflow_runs` and `workflow_run_events`, the storage for workflow execution history. Signed-in users can read their own rows; all writes go through the migration's database functions. Nothing in the application uses it yet.
+
+It is not applied automatically and requires `20261230000000_workflows.sql` and `20261231000000_workflow_node_config.sql` to have been applied first. Review it, then run it once in the Supabase SQL Editor.
 
 ### Verify tables and RLS
 
