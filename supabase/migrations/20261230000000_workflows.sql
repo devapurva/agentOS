@@ -220,6 +220,13 @@ begin
 end;
 $$;
 
+-- The check constraint calls this as the writing user, so authenticated needs
+-- EXECUTE. State it here rather than relying on default privileges.
+revoke all on function public.workflow_definition_is_valid(jsonb)
+    from public, anon, authenticated, service_role;
+grant execute on function public.workflow_definition_is_valid(jsonb)
+    to authenticated;
+
 create function public.prevent_workflow_identity_change()
 returns trigger
 language plpgsql
@@ -312,6 +319,10 @@ create trigger workflows_prevent_identity_change
 
 alter table public.workflows enable row level security;
 
+-- Default privileges differ between projects and between the roles that run
+-- migrations, so reset whatever the new table inherited before granting.
+revoke all privileges on table public.workflows
+    from public, anon, authenticated, service_role;
 grant select, insert, update, delete on public.workflows to authenticated;
 
 create policy "Workflows are readable by their owner"

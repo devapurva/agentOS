@@ -27,16 +27,25 @@ const migrations = [
     "20261230000000_workflows.sql",
 ];
 
+const readMigration = (file: string) =>
+    readFileSync(
+        path.resolve(
+            import.meta.dirname,
+            "../../../supabase/migrations",
+            file,
+        ),
+        "utf8",
+    );
+
 const SUPABASE_STAND_INS = `
     create role anon nologin;
     create role authenticated nologin;
+    create role service_role nologin bypassrls;
     create schema auth;
     create table auth.users (id uuid primary key);
     create function auth.uid() returns uuid language sql stable as
         $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
     grant usage on schema auth, public to anon, authenticated;
-    alter default privileges in schema public
-        grant all on tables to anon, authenticated;
     alter default privileges in schema public
         grant all on functions to anon, authenticated;
 `;
@@ -49,12 +58,7 @@ const db = new PGlite();
 beforeAll(async () => {
     await db.exec(SUPABASE_STAND_INS);
     for (const file of migrations) {
-        const location = path.resolve(
-            import.meta.dirname,
-            "../../../supabase/migrations",
-            file,
-        );
-        await db.exec(readFileSync(location, "utf8"));
+        await db.exec(readMigration(file));
     }
     await db.query("insert into auth.users (id) values ($1), ($2)", [
         OWNER,
@@ -96,15 +100,19 @@ const zodAccepts = (value: unknown) =>
     workflowDefinitionSchema.safeParse(value).success;
 
 /** Runs as a signed-in user, or as anon when the ID is null. */
-async function as<T>(userId: string | null, run: () => Promise<T>) {
-    await db.query("select set_config('request.jwt.claim.sub', $1, false)", [
+async function as<T>(
+    userId: string | null,
+    run: () => Promise<T>,
+    database = db,
+) {
+    await database.query("select set_config('request.jwt.claim.sub', $1, false)", [
         userId ?? "",
     ]);
-    await db.exec(`set role ${userId ? "authenticated" : "anon"}`);
+    await database.exec(`set role ${userId ? "authenticated" : "anon"}`);
     try {
         return await run();
     } finally {
-        await db.exec("reset role");
+        await database.exec("reset role");
     }
 }
 
@@ -354,19 +362,37 @@ describe("direct writes by a signed-in user", () => {
         expect(await update("user_id = $2", OTHER)).toBe(CHECK_VIOLATION);
     });
 
-    it("hides the row from other users and anon", async () => {
+    it("hides the row from other users and denies anon", async () => {
         const run = (sql: string) => db.query(sql, [id]);
-        for (const userId of [OTHER, null]) {
-            await as(userId, async () => {
-                for (const sql of [
-                    "select 1 from public.workflows where id = $1",
-                    "update public.workflows set name = 'X', revision = revision + 1 where id = $1 returning 1",
-                    "delete from public.workflows where id = $1 returning 1",
-                ]) {
-                    expect((await run(sql)).rows).toHaveLength(0);
-                }
-            });
-        }
+        const statements = [
+            "select 1 from public.workflows where id = $1",
+            "update public.workflows set name = 'X', revision = revision + 1 where id = $1 returning 1",
+            "delete from public.workflows where id = $1 returning 1",
+        ];
+
+        await as(OTHER, async () => {
+            for (const sql of statements) {
+                expect((await run(sql)).rows).toHaveLength(0);
+            }
+            // With a WHERE or RETURNING clause that reads the row, the SELECT
+            // policy applies too and would hide a broken UPDATE or DELETE
+            // policy. These two statements have neither.
+            const updated = await db.query(
+                "update public.workflows set revision = 2",
+            );
+            expect(updated.affectedRows).toBe(0);
+            const deleted = await db.query("delete from public.workflows");
+            expect(deleted.affectedRows).toBe(0);
+        });
+        // anon has no table privileges, so it is refused before RLS applies.
+        await as(null, async () => {
+            for (const sql of statements) {
+                await expect(run(sql)).rejects.toMatchObject({
+                    code: "42501",
+                    message: "permission denied for table workflows",
+                });
+            }
+        });
         const own = await as(OWNER, () =>
             run("select 1 from public.workflows where id = $1"),
         );
@@ -482,5 +508,210 @@ describe("repository saves against the database", () => {
                 definition: draft,
             }),
         ).toEqual({ status: "not_found" });
+    });
+});
+
+describe("workflows privileges", () => {
+    // The worst case: a migration role other than the superuser, whose default
+    // privileges hand every new table and function to everyone.
+    const PERMISSIVE_MIGRATOR = `
+        create role migrator nologin;
+        grant usage, create on schema public to migrator;
+        grant usage on schema auth to migrator;
+        grant references on auth.users to migrator;
+        alter default privileges for role migrator in schema public
+            grant all on tables to public, anon, authenticated, service_role;
+        alter default privileges for role migrator in schema public
+            grant all on functions to public, anon, authenticated, service_role;
+    `;
+    const ALL = [
+        "DELETE",
+        "INSERT",
+        "MAINTAIN",
+        "REFERENCES",
+        "SELECT",
+        "TRIGGER",
+        "TRUNCATE",
+        "UPDATE",
+    ];
+    const EXPECTED = {
+        public: [],
+        anon: [],
+        authenticated: ["DELETE", "INSERT", "SELECT", "UPDATE"],
+        service_role: [],
+    };
+
+    const permissive = new PGlite();
+
+    beforeAll(async () => {
+        const [foundation, workflows] = migrations.map(readMigration);
+        await permissive.exec(SUPABASE_STAND_INS);
+        await permissive.exec(foundation);
+        await permissive.exec(PERMISSIVE_MIGRATOR);
+        await permissive.exec("set role migrator");
+        // Controls show what the defaults do without a REVOKE.
+        await permissive.exec("create table public.control ()");
+        await permissive.exec(
+            "create function public.control() returns int language sql return 1",
+        );
+        await permissive.exec(workflows);
+        await permissive.exec("reset role");
+        await permissive.query(
+            "insert into auth.users (id) values ($1), ($2)",
+            [OWNER, OTHER],
+        );
+    }, 60_000);
+
+    afterAll(() => permissive.close());
+
+    /** Effective privileges, including any inherited through PUBLIC. */
+    async function privileges(database: PGlite, table: string) {
+        const { rows } = await database.query<{
+            role: string;
+            privilege: string;
+            granted: boolean;
+        }>(
+            `select role, privilege,
+                    has_table_privilege(role, $1, privilege) as granted
+             from unnest($2::text[]) as role, unnest($3::text[]) as privilege
+             order by privilege`,
+            [table, Object.keys(EXPECTED), ALL],
+        );
+        return Object.fromEntries(
+            Object.keys(EXPECTED).map((role) => [
+                role,
+                rows
+                    .filter((row) => row.role === role && row.granted)
+                    .map((row) => row.privilege),
+            ]),
+        );
+    }
+
+    it("starts from defaults that would grant everything", async () => {
+        expect(await privileges(permissive, "public.control")).toEqual({
+            public: ALL,
+            anon: ALL,
+            authenticated: ALL,
+            service_role: ALL,
+        });
+    });
+
+    it.each<[string, PGlite]>([
+        ["no default table grants", db],
+        ["permissive defaults of another migration role", permissive],
+    ])("are exactly the intended ones with %s", async (_case, database) => {
+        expect(await privileges(database, "public.workflows")).toEqual(EXPECTED);
+    });
+
+    const VALIDATOR = "public.workflow_definition_is_valid(jsonb)";
+    const ROLES = Object.keys(EXPECTED);
+
+    async function executors(database: PGlite, signature: string) {
+        const { rows } = await database.query<{ role: string }>(
+            `select role from unnest($2::text[]) as role
+             where has_function_privilege(role, $1, 'execute')`,
+            [signature, ROLES],
+        );
+        return rows.map((row) => row.role);
+    }
+
+    it("starts from defaults that would let everyone execute", async () => {
+        expect(await executors(permissive, "public.control()")).toEqual(ROLES);
+    });
+
+    it.each<[string, PGlite]>([
+        ["no default table grants", db],
+        ["permissive defaults of another migration role", permissive],
+    ])(
+        "lets only authenticated run the validator with %s",
+        async (_case, database) => {
+            expect(await executors(database, VALIDATOR)).toEqual([
+                "authenticated",
+            ]);
+        },
+    );
+
+    it("supports real writes under permissive defaults", async () => {
+        const asUser = <T>(userId: string | null, run: () => Promise<T>) =>
+            as(userId, run, permissive);
+        const query = <T = unknown>(sql: string, params: unknown[] = []) =>
+            permissive.query<T>(sql, params);
+        const validate = () =>
+            query(
+                "select public.workflow_definition_is_valid($1::text::jsonb) as ok",
+                [JSON.stringify(def(ab))],
+            );
+        const insertFor = (owner: string) =>
+            query<{ id: string }>(
+                "insert into public.workflows (user_id, name) values ($1, 'W') returning id",
+                [owner],
+            );
+
+        // The triggers below must work without any of this.
+        for (const trigger of [
+            "public.enforce_workflow_revision()",
+            "public.prevent_workflow_identity_change()",
+        ]) {
+            expect(await executors(permissive, trigger)).not.toContain(
+                "authenticated",
+            );
+        }
+
+        await asUser(OWNER, async () => {
+            expect((await validate()).rows).toEqual([{ ok: true }]);
+
+            const { id } = (await insertFor(OWNER)).rows[0];
+            const updated = await query<{ revision: number; touched: boolean }>(
+                `update public.workflows
+                 set definition = $2::text::jsonb, revision = revision + 1
+                 where id = $1
+                 returning revision, updated_at > created_at as touched`,
+                [id, JSON.stringify(def(ab, [edge("1", "a", "b")]))],
+            );
+            expect(updated.rows).toEqual([{ revision: 2, touched: true }]);
+
+            // The constraint and both triggers still reject bad writes.
+            for (const set of [
+                "definition = '{}', revision = revision + 1",
+                "name = 'N'",
+                "id = gen_random_uuid(), revision = revision + 1",
+            ]) {
+                expect(
+                    await outcome(query(`update public.workflows set ${set}`)),
+                ).toBe(CHECK_VIOLATION);
+            }
+            expect(await outcome(insertFor(OTHER))).toBe(RLS_VIOLATION);
+        });
+
+        await asUser(OTHER, async () => {
+            expect(
+                (await query("select 1 from public.workflows")).rows,
+            ).toHaveLength(0);
+            for (const sql of [
+                "update public.workflows set revision = 3",
+                "delete from public.workflows",
+            ]) {
+                expect((await query(sql)).affectedRows).toBe(0);
+            }
+        });
+
+        await asUser(null, async () => {
+            await expect(validate()).rejects.toMatchObject({
+                code: "42501",
+                message:
+                    "permission denied for function workflow_definition_is_valid",
+            });
+            await expect(
+                query("select 1 from public.workflows"),
+            ).rejects.toMatchObject({
+                code: "42501",
+                message: "permission denied for table workflows",
+            });
+        });
+
+        const deleted = await asUser(OWNER, () =>
+            query("delete from public.workflows"),
+        );
+        expect(deleted.affectedRows).toBe(1);
     });
 });
