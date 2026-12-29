@@ -11,20 +11,25 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:db": "vitest run workflows-database"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.121.0",
+    "@xyflow/react": "^13.1.0",
     "clsx": "^2.1.1",
     "lucide-react": "^1.91.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "tailwind-merge": "^3.5.0"
+    "tailwind-merge": "^3.5.0",
+    "zod": "^4.6.7",
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.3.16",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
     "@types/react": "^19",

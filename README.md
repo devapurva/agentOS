@@ -90,6 +90,12 @@ Signup email links return to `/auth/callback`; that route exchanges the authoriz
 
 The separate migration `supabase/migrations/20261222010000_create_profile_on_signup.sql` creates a profile row after a new Auth user is inserted. It is intentionally not applied automatically. Review the complete SQL before running it manually in the Supabase SQL Editor; without this trigger, signups still work but do not automatically populate `public.profiles`.
 
+### Workflows migration
+
+`supabase/migrations/20261230000000_workflows.sql` creates the `workflows` table used by the visual builder at `/workflows`, with owner-only RLS policies. It is not applied automatically: review it, then run it once in the Supabase SQL Editor. Until then, the Workflows pages show an error state. Workflows can be designed and saved, but not run yet.
+
+`npm run test:db` executes this migration against PGlite (PostgreSQL 17 compiled to WebAssembly, in memory; no Docker or Supabase project needed) and checks its constraints, triggers and RLS policies. It also runs as part of `npm test`. Supabase's `auth` schema and roles are stand-ins there, so it does not replace verification against a real Supabase database.
+
 ### Verify tables and RLS
 
 In the SQL Editor, check the three tables and whether RLS is enabled:

@@ -139,6 +139,8 @@ function RoutePageSync({
     useEffect(() => {
         if (pathname.startsWith("/agents")) {
             onNavigate("Agents");
+        } else if (pathname.startsWith("/workflows")) {
+            onNavigate("Workflows");
         } else if (pathname === "/dashboard") {
             onNavigate("Overview");
         } else if (pathname.startsWith("/executions")) {
@@ -397,6 +399,9 @@ export function AppShell({
         if (page === "Agents") {
             setSelectedPage(page);
             router.push("/agents");
+        } else if (page === "Workflows") {
+            setSelectedPage(page);
+            router.push("/workflows");
         } else if (page === "Overview") {
             setSelectedPage(page);
             router.push("/dashboard");
