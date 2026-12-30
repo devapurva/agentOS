@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
@@ -22,6 +23,9 @@ import { WorkflowRepositoryError } from "@/features/workflows/workflows-reposito
 import { STUB_AGENT_PREFIX } from "@/features/workflows/workflows-run-handlers";
 import type { PreflightResult } from "@/features/workflows/workflows-run-preflight";
 import {
+    WORKFLOW_RUN_MAX_POLL_INTERVAL_MS,
+    WORKFLOW_RUN_FUNCTION_LIMIT_MS,
+    WORKFLOW_RUN_MAX_TIMEOUT_MS,
     WORKFLOW_RUN_TIMEOUT_MS,
     startWorkflowExecution,
     type StartWorkflowExecutionParams,
@@ -72,6 +76,7 @@ const db = vi.hoisted(() => {
         failSnapshot: null as unknown,
         snapshotOverride: null as null | ((run: Run) => Run),
         afterStart: null as null | (() => void),
+        startFault: null as null | WorkflowRunErrorKind,
     };
     return state;
 });
@@ -116,6 +121,7 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
                     created: false,
                 };
             }
+            if (db.startFault) throw fail(db.startFault);
             const workflow = db.workflow;
             if (!workflow || workflow.id !== params.workflowId) {
                 throw fail("not_found");
@@ -218,6 +224,23 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
     };
 });
 
+const watchFault = vi.hoisted(() => ({ error: null as unknown }));
+vi.mock("@/features/workflows/workflows-run-cancel-watch", async (original) => {
+    const actual =
+        await original<
+            typeof import("@/features/workflows/workflows-run-cancel-watch")
+        >();
+    return {
+        ...actual,
+        watchRunCancellation: (
+            ...args: Parameters<typeof actual.watchRunCancellation>
+        ) => {
+            if (watchFault.error) throw watchFault.error;
+            return actual.watchRunCancellation(...args);
+        },
+    };
+});
+
 const preflight = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock("@/features/workflows/workflows-run-preflight", () => ({
     preflightWorkflowRun: preflight.run,
@@ -270,6 +293,8 @@ beforeEach(() => {
     db.failSnapshot = null;
     db.snapshotOverride = null;
     db.afterStart = null;
+    db.startFault = null;
+    watchFault.error = null;
     getUser.mockReset();
     repository.requestWorkflowRunCancel.mockReset();
     repository.markWorkflowRunInterrupted.mockReset();
@@ -915,8 +940,8 @@ describe("the caller giving up", () => {
 });
 
 describe("the time limit", () => {
-    it("is five minutes by default", async () => {
-        expect(WORKFLOW_RUN_TIMEOUT_MS).toBe(300_000);
+    it("is 240 seconds by default", async () => {
+        expect(WORKFLOW_RUN_TIMEOUT_MS).toBe(240_000);
         const hold = gate();
         const started = (await launch(
             {},
@@ -925,7 +950,7 @@ describe("the time limit", () => {
         let done: WorkflowRunCompletion | undefined;
         void started.completion.then((value) => (done = value));
 
-        await vi.advanceTimersByTimeAsync(299_999);
+        await vi.advanceTimersByTimeAsync(239_999);
         expect(done).toBeUndefined();
         await vi.advanceTimersByTimeAsync(1);
         expect(done).toMatchObject({
@@ -1269,6 +1294,248 @@ describe("the completion promise", () => {
         expect(completion).toMatchObject({
             status: "failed",
             failure: { error: { code: "INVALID_OUTPUT" } },
+        });
+    });
+});
+
+describe("executor option validation", () => {
+    it("keeps the default and maximum inside the function limit", () => {
+        expect(WORKFLOW_RUN_TIMEOUT_MS).toBe(240 * 1000);
+        expect(WORKFLOW_RUN_MAX_TIMEOUT_MS).toBe(270 * 1000);
+        expect(WORKFLOW_RUN_TIMEOUT_MS).toBeLessThanOrEqual(
+            WORKFLOW_RUN_MAX_TIMEOUT_MS,
+        );
+        // At least 30 seconds remain for terminal persistence and cleanup.
+        expect(
+            WORKFLOW_RUN_FUNCTION_LIMIT_MS - WORKFLOW_RUN_MAX_TIMEOUT_MS,
+        ).toBeGreaterThanOrEqual(30_000);
+    });
+
+    it("declares a route maxDuration equal to the function limit", async () => {
+        const source = await readFile(
+            "src/app/api/workflows/[id]/runs/route.ts",
+            "utf8",
+        );
+        expect(source).toMatch(
+            new RegExp(
+                `^export const maxDuration = ${WORKFLOW_RUN_FUNCTION_LIMIT_MS / 1000};$`,
+                "m",
+            ),
+        );
+    });
+
+    it.each([
+        ["NaN", Number.NaN],
+        ["Infinity", Number.POSITIVE_INFINITY],
+        ["-Infinity", Number.NEGATIVE_INFINITY],
+        ["zero", 0],
+        ["negative zero", -0],
+        ["negative", -1],
+        ["fractional", 1.5],
+        ["above the maximum", WORKFLOW_RUN_MAX_TIMEOUT_MS + 1],
+        ["the function limit", WORKFLOW_RUN_FUNCTION_LIMIT_MS],
+        ["the former ten-minute maximum", 10 * 60 * 1000],
+        ["the 15-minute threshold", 15 * 60 * 1000],
+        ["beyond setTimeout", 2 ** 31],
+        ["unsafe", Number.MAX_SAFE_INTEGER + 2],
+        ["a string", "1000" as unknown as number],
+        ["null", null as unknown as number],
+    ])("refuses a timeout of %s before creating a run", async (_name, timeoutMs) => {
+        const handlers = fakeHandlers();
+
+        const result = await launch({}, { timeoutMs, handlers });
+
+        expect(result).toMatchObject({ status: "error" });
+        expect(db.runs).toHaveLength(0);
+        expect(db.calls.start).toBe(0);
+        expect(handlers.agent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["NaN", Number.NaN],
+        ["zero", 0],
+        ["negative", -5],
+        ["Infinity", Number.POSITIVE_INFINITY],
+        ["fractional", 0.5],
+        ["too slow", WORKFLOW_RUN_MAX_POLL_INTERVAL_MS + 1],
+    ])("refuses a cancellation poll interval of %s", async (_name, interval) => {
+        const result = await launch({}, { cancelPollIntervalMs: interval });
+
+        expect(result).toMatchObject({ status: "error" });
+        expect(db.runs).toHaveLength(0);
+    });
+
+    it("accepts the smallest and the largest timeout", async () => {
+        expect((await execute({ timeoutMs: 1 })).completion.status).toMatch(
+            /succeeded|timed_out/,
+        );
+        db.runs = [];
+        const { completion } = await execute(
+            { timeoutMs: WORKFLOW_RUN_MAX_TIMEOUT_MS },
+            { idempotencyKey: "f3333333-3333-4333-8333-333333333333" },
+        );
+        expect(completion.status).toBe("succeeded");
+    });
+});
+
+describe("the per-user rate limit", () => {
+    it("reports the database's refusal and executes nothing", async () => {
+        db.startFault = "rate_limited";
+        const handlers = fakeHandlers();
+
+        const result = await launch({}, { handlers });
+
+        expect(result).toMatchObject({ status: "rate_limited" });
+        expect(handlers.agent).not.toHaveBeenCalled();
+        expect(db.runs).toHaveLength(0);
+    });
+});
+
+describe("the per-user run limit", () => {
+    it("reports the database's refusal and executes nothing", async () => {
+        db.startFault = "too_many_runs";
+        const handlers = fakeHandlers();
+
+        const result = await launch({}, { handlers });
+
+        expect(result).toMatchObject({ status: "too_many_runs" });
+        expect(handlers.agent).not.toHaveBeenCalled();
+        expect(db.runs).toHaveLength(0);
+    });
+});
+
+describe("cleanup when setup fails", () => {
+    /** A signal that counts the listeners that are added and not removed. */
+    function trackedSignal() {
+        const controller = new AbortController();
+        const live = new Set<EventListenerOrEventListenerObject>();
+        const add = controller.signal.addEventListener.bind(controller.signal);
+        const remove = controller.signal.removeEventListener.bind(
+            controller.signal,
+        );
+        vi.spyOn(controller.signal, "addEventListener").mockImplementation(
+            (
+                type: string,
+                listener: EventListenerOrEventListenerObject,
+                options?: boolean | AddEventListenerOptions,
+            ) => {
+                live.add(listener);
+                add(type, listener, options);
+            },
+        );
+        vi.spyOn(controller.signal, "removeEventListener").mockImplementation(
+            (
+                type: string,
+                listener: EventListenerOrEventListenerObject,
+                options?: boolean | EventListenerOptions,
+            ) => {
+                live.delete(listener);
+                remove(type, listener, options);
+            },
+        );
+        return { controller, live };
+    }
+
+    it("removes the caller's listener when the watcher cannot start", async () => {
+        const { controller, live } = trackedSignal();
+        watchFault.error = new Error("no watcher");
+
+        const { completion } = await execute({ signal: controller.signal });
+
+        expect(completion).toMatchObject({
+            status: "persistence_failed",
+            stage: "engine",
+        });
+        expect(live.size).toBe(0);
+        // The afterEach checks that no timer survived either.
+    });
+
+    it("never leaks the watcher when the timeout timer cannot be set", async () => {
+        const { controller, live } = trackedSignal();
+        const original = globalThis.setTimeout;
+        vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+            handler: never,
+            delay?: number,
+            ...rest: never[]
+        ) => {
+            if (delay === 12_345) throw new Error("no timer");
+            return original(handler, delay, ...rest);
+        }) as typeof setTimeout);
+
+        const { completion } = await execute({
+            signal: controller.signal,
+            timeoutMs: 12_345,
+        });
+
+        expect(completion).toMatchObject({
+            status: "persistence_failed",
+            stage: "engine",
+        });
+        expect(live.size).toBe(0);
+        // The watcher had scheduled its first check before the failure.
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("cleans up when the handler factory throws", async () => {
+        const { controller, live } = trackedSignal();
+
+        const { completion } = await execute({
+            signal: controller.signal,
+            handlers: () => {
+                throw new Error("no handlers");
+            },
+        });
+
+        expect(completion).toMatchObject({
+            status: "persistence_failed",
+            stage: "engine",
+        });
+        expect(live.size).toBe(0);
+    });
+
+    it("gives a handler factory the authenticated user and the client", async () => {
+        const factory = vi.fn(() => fakeHandlers());
+
+        await execute({ handlers: factory });
+
+        expect(factory).toHaveBeenCalledWith({ supabase, userId: USER_ID });
+    });
+
+    it("never rejects, whatever the setup throws", async () => {
+        watchFault.error = "not even an Error";
+
+        const { completion } = await execute();
+
+        expect(completion.status).toBe("persistence_failed");
+    });
+
+    it("removes the caller's listener after a normal run", async () => {
+        const { controller, live } = trackedSignal();
+
+        const { completion } = await execute({ signal: controller.signal });
+
+        expect(completion.status).toBe("succeeded");
+        expect(live.size).toBe(0);
+    });
+
+    it("lets the first abort win: the caller's, then a later request", async () => {
+        const controller = new AbortController();
+        const hold = gate();
+        const started = (await launch(
+            {},
+            { signal: controller.signal, handlers: handlersWith(hold.handler) },
+        )) as Started;
+        await settle();
+
+        controller.abort(new DOMException("timeout-like", "TimeoutError"));
+        db.runs[0].cancelRequestedAt = null;
+        await settle();
+        const completion = await started.completion;
+
+        // A caller's reason is never read as the run's own timeout.
+        expect(completion).toMatchObject({
+            status: "failed",
+            failure: { error: { code: "RUN_CANCELLED" } },
         });
     });
 });

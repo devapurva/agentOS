@@ -28,6 +28,7 @@ import {
 import {
     CANCEL_POLL_INTERVAL_MS,
     watchRunCancellation,
+    type CancellationWatch,
 } from "@/features/workflows/workflows-run-cancel-watch";
 import { createStubHandlers } from "@/features/workflows/workflows-run-handlers";
 import {
@@ -46,11 +47,34 @@ import {
 } from "@/features/workflows/workflows-runs-repository";
 
 /**
- * How long an execution may take. It stays well under the 15 minutes of
- * silence after which mark_workflow_run_interrupted fails a run, because a
- * handler that is still working records nothing.
+ * The function limit of the hosting platform, in milliseconds. It must match
+ * `maxDuration` in src/app/api/workflows/[id]/runs/route.ts (a test checks).
  */
-export const WORKFLOW_RUN_TIMEOUT_MS = 5 * 60 * 1000;
+export const WORKFLOW_RUN_FUNCTION_LIMIT_MS = 300 * 1000;
+/**
+ * How long an execution may take by default: 240 seconds, which leaves 60 of
+ * the 300 for the request that starts the run, writing the terminal state
+ * and cleanup. Far below the 15 minutes of silence after which
+ * mark_workflow_run_interrupted fails a run.
+ */
+export const WORKFLOW_RUN_TIMEOUT_MS = 240 * 1000;
+/**
+ * The longest a caller may ask for: 270 seconds, which still leaves 30 of the
+ * function's 300 to record the outcome before the platform stops it.
+ */
+export const WORKFLOW_RUN_MAX_TIMEOUT_MS = 270 * 1000;
+/** The cancellation check may not be slower than a run may be long. */
+export const WORKFLOW_RUN_MAX_POLL_INTERVAL_MS = 60 * 1000;
+
+/** A usable duration: a finite whole number of milliseconds in (0, max]. */
+function isDuration(value: unknown, max: number): value is number {
+    return (
+        typeof value === "number" &&
+        Number.isSafeInteger(value) &&
+        value > 0 &&
+        value <= max
+    );
+}
 
 export type StartWorkflowExecutionParams = {
     workflowId: string;
@@ -69,9 +93,25 @@ export type WorkflowExecutionOptions = {
      * not a user cancel.
      */
     signal?: AbortSignal;
-    /** Replaced by real handlers in a later stage. */
-    handlers?: NodeHandlers;
+    /**
+     * Handlers, or a function that makes them once the user is authenticated,
+     * which is how handlers that act for the user get the ID the execution
+     * authenticated instead of one the caller supplies. Defaults to the
+     * simulated handlers: real agents are opted into with
+     * createAgentWorkflowHandlers.
+     */
+    handlers?:
+        | NodeHandlers
+        | ((context: {
+              supabase: WorkflowsSupabaseClient;
+              userId: string;
+          }) => NodeHandlers);
+    /**
+     * A whole number of milliseconds, at most WORKFLOW_RUN_MAX_TIMEOUT_MS.
+     * Anything else makes startWorkflowExecution refuse before a run exists.
+     */
     timeoutMs?: number;
+    /** A whole number of milliseconds, at most one minute. */
     cancelPollIntervalMs?: number;
     now?: () => Date;
 };
@@ -110,17 +150,25 @@ export type StartWorkflowExecutionResult =
     | { status: "not_ready"; issues: (ReadinessIssue | AgentIssue)[] }
     | { status: "invalid_input"; issues: ReadinessIssue[] }
     | { status: "already_running"; message: string }
+    /** The user already has the most runs the database allows at once. */
+    | { status: "too_many_runs"; message: string }
+    /** The user has created the most runs allowed in the recent window. */
+    | { status: "rate_limited"; message: string }
     | {
           status: "conflict" | "not_found" | "unauthenticated" | "error";
           message: string;
       };
 
 const messages = {
+    rate_limited:
+        "You have started too many workflows recently. Wait a few minutes and try again.",
     conflict: "This workflow has changed. Reload it and try again.",
     not_found: "This workflow is no longer available.",
     unauthenticated: "Your session has expired. Sign in again to continue.",
     error: "The workflow could not be started. Please try again.",
     already_running: "This workflow is already running.",
+    too_many_runs:
+        "You have too many workflows running. Wait for one to finish and try again.",
 };
 
 const failure = (
@@ -186,41 +234,54 @@ async function executeCreatedRun(
         return persistenceFailure(runId, "snapshot", "out_of_sequence", 0);
     }
 
+    // Everything below that holds a resource is released in the finally
+    // block, including when a later step of the setup throws.
+    let watch: CancellationWatch | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let forwardCallerAbort: (() => void) | undefined;
     const cancelController = new AbortController();
     const timeoutController = new AbortController();
     // The engine reads a reason named TimeoutError as RUN_TIMEOUT, so the
     // caller's own reason is never passed on: only this executor's timer may
     // produce one.
     const callerController = new AbortController();
-    const forwardCallerAbort = () =>
-        callerController.abort(
-            new DOMException("The run was cancelled.", "AbortError"),
-        );
-    if (callerSignal?.aborted) forwardCallerAbort();
-    else callerSignal?.addEventListener("abort", forwardCallerAbort);
-    const watch = watchRunCancellation({
-        supabase,
-        userId,
-        runId,
-        controller: cancelController,
-        intervalMs: cancelPollIntervalMs,
-    });
-    // Not AbortSignal.timeout(), whose timer fake timers cannot control.
-    const timer = setTimeout(
-        () =>
-            timeoutController.abort(
-                new DOMException("The run took too long.", "TimeoutError"),
-            ),
-        timeoutMs,
-    );
 
     try {
+        // The first abort decides: the caller's, the user's cancel request or
+        // the timer's, whichever fires first. A caller that has already
+        // aborted is forwarded before anything else is started.
+        forwardCallerAbort = () =>
+            callerController.abort(
+                new DOMException("The run was cancelled.", "AbortError"),
+            );
+        if (callerSignal?.aborted) forwardCallerAbort();
+        else callerSignal?.addEventListener("abort", forwardCallerAbort);
+        const resolvedHandlers =
+            typeof handlers === "function"
+                ? handlers({ supabase, userId })
+                : handlers;
+        watch = watchRunCancellation({
+            supabase,
+            userId,
+            runId,
+            controller: cancelController,
+            intervalMs: cancelPollIntervalMs,
+        });
+        // Not AbortSignal.timeout(), whose timer fake timers cannot control.
+        timer = setTimeout(
+            () =>
+                timeoutController.abort(
+                    new DOMException("The run took too long.", "TimeoutError"),
+                ),
+            timeoutMs,
+        );
+
         const result = await runWorkflow({
             runId,
             // What the database stored, never what the caller sent.
             definition: snapshot.definition,
             input: snapshot.input,
-            handlers,
+            handlers: resolvedHandlers,
             signal: AbortSignal.any([
                 callerController.signal,
                 cancelController.signal,
@@ -279,9 +340,11 @@ async function executeCreatedRun(
                   lastSeq,
               );
     } finally {
-        watch.dispose();
+        watch?.dispose();
         clearTimeout(timer);
-        callerSignal?.removeEventListener("abort", forwardCallerAbort);
+        if (forwardCallerAbort) {
+            callerSignal?.removeEventListener("abort", forwardCallerAbort);
+        }
     }
 }
 
@@ -314,6 +377,19 @@ export async function startWorkflowExecution(
         return failure("error");
     }
     if (options.signal?.aborted) return failure("error");
+    // Checked before anything is created: a run that could never be given a
+    // sensible deadline must not exist.
+    if (
+        (options.timeoutMs !== undefined &&
+            !isDuration(options.timeoutMs, WORKFLOW_RUN_MAX_TIMEOUT_MS)) ||
+        (options.cancelPollIntervalMs !== undefined &&
+            !isDuration(
+                options.cancelPollIntervalMs,
+                WORKFLOW_RUN_MAX_POLL_INTERVAL_MS,
+            ))
+    ) {
+        return failure("error");
+    }
 
     try {
         // The one authentication of this execution.
@@ -374,6 +450,16 @@ export async function startWorkflowExecution(
                     return {
                         status: "already_running",
                         message: messages.already_running,
+                    };
+                case "too_many_runs":
+                    return {
+                        status: "too_many_runs",
+                        message: messages.too_many_runs,
+                    };
+                case "rate_limited":
+                    return {
+                        status: "rate_limited",
+                        message: messages.rate_limited,
                     };
             }
         } else {

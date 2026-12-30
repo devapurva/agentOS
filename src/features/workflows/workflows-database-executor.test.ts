@@ -17,6 +17,7 @@ vi.mock("server-only", () => ({}));
 
 import type { WorkflowEvent } from "@/features/workflows/engine/events";
 import { replayEvents } from "@/features/workflows/engine/replay";
+import { createClientFactory } from "@/features/workflows/test-support/pglite-supabase-client";
 import * as engine from "@/features/workflows/engine/test-helpers";
 import { runSimulatedTool } from "@/features/workflows/engine/tools";
 import {
@@ -38,6 +39,7 @@ import {
     listWorkflowRunEvents,
     markWorkflowRunInterrupted,
     requestWorkflowRunCancel,
+    getActiveWorkflowRun,
     startWorkflowRun,
 } from "@/features/workflows/workflows-runs-repository";
 
@@ -47,6 +49,7 @@ const migrations = [
     "20261230000000_workflows.sql",
     "20261231000000_workflow_node_config.sql",
     "20270101000000_workflow_runs.sql",
+    "20270102000000_workflow_run_concurrency_limit.sql",
 ];
 
 const SUPABASE_STAND_INS = `
@@ -101,116 +104,7 @@ beforeAll(async () => {
 
 afterAll(() => db.close());
 
-type Transaction = Parameters<Parameters<PGlite["transaction"]>[0]>[0];
-
-/** What PostgREST answers with: data or an error carrying the SQLSTATE. */
-async function respond(
-    user: string | null,
-    role: "authenticated" | "anon",
-    run: (tx: Transaction) => Promise<unknown>,
-) {
-    try {
-        const data = await db.transaction(async (tx) => {
-            // Local to this transaction, so that overlapping calls by
-            // different users cannot see each other's identity.
-            await tx.query(
-                "select set_config('request.jwt.claim.sub', $1, true)",
-                [user ?? ""],
-            );
-            await tx.exec(`set local role ${role}`);
-            return run(tx);
-        });
-        return { data, error: null };
-    } catch (error) {
-        const { code, message } = error as { code?: string; message: string };
-        return { data: null, error: { code, message } };
-    }
-}
-
-/**
- * A Supabase client for one caller. A null user is a caller whose token is
- * valid for the database role but names nobody, as auth.uid() sees it.
- */
-function clientFor(
-    user: string | null,
-    role: "authenticated" | "anon" = "authenticated",
-) {
-    const from = (table: string) => {
-        let columns = "*";
-        const where: string[] = [];
-        const params: unknown[] = [];
-        let order = "";
-        let limit = "";
-        let single = false;
-        const bind = (value: unknown) => `$${params.push(value)}`;
-
-        const run = () =>
-            respond(user, role, async (tx) => {
-                const sql = `select to_jsonb(t) as row from (
-                    select ${columns} from public.${table}
-                    ${where.length ? `where ${where.join(" and ")}` : ""}
-                    ${order} ${limit}) t`;
-                const { rows } = await tx.query<{ row: unknown }>(sql, params);
-                return single ? (rows[0]?.row ?? null) : rows.map((r) => r.row);
-            });
-
-        const query = {
-            select: (list: string) => ((columns = list), query),
-            eq: (column: string, value: unknown) => (
-                where.push(`${column} = ${bind(value)}`), query
-            ),
-            gt: (column: string, value: unknown) => (
-                where.push(`${column} > ${bind(value)}`), query
-            ),
-            in: (column: string, values: unknown[]) => (
-                where.push(`${column}::text = any(${bind(values)}::text[])`),
-                query
-            ),
-            order: (column: string, { ascending }: { ascending: boolean }) => (
-                (order = `order by ${column} ${ascending ? "asc" : "desc"}`),
-                query
-            ),
-            limit: (count: number) => ((limit = `limit ${count}`), query),
-            maybeSingle: () => ((single = true), query),
-            overrideTypes: run,
-        };
-        return query;
-    };
-
-    const rpc = (name: string, args: Record<string, unknown>) =>
-        respond(user, role, async (tx) => {
-            const entries = Object.entries(args);
-            const call = entries
-                .map(([key, value], index) => {
-                    const json = typeof value === "object" && value !== null;
-                    return `${key} => $${index + 1}${json ? "::text::jsonb" : ""}`;
-                })
-                .join(", ");
-            const params = entries.map(([, value]) =>
-                typeof value === "object" && value !== null
-                    ? JSON.stringify(value)
-                    : value,
-            );
-            // A function that returns a table comes back as a list of rows.
-            const sql =
-                name === "start_workflow_run"
-                    ? `select coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) as data
-                       from public.${name}(${call}) t`
-                    : `select to_jsonb(public.${name}(${call})) as data`;
-            return (await tx.query<{ data: unknown }>(sql, params)).rows[0].data;
-        });
-
-    return {
-        auth: {
-            getUser: async () => ({
-                data: { user: user ? { id: user } : null },
-                error: null,
-            }),
-        },
-        from,
-        rpc,
-    } as unknown as WorkflowsSupabaseClient;
-}
+const clientFor = createClientFactory(db);
 
 /** A client whose append of one event fails, before or after it is stored. */
 function failingAppend(
@@ -299,8 +193,205 @@ const begin = async (workflowId?: string) =>
         })
     ).runId;
 
-beforeEach(() => {
+beforeEach(async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
+    // Runs left by one test would count against the per-user limits of the
+    // next.
+    await db.exec("delete from public.workflow_runs");
+});
+
+describe("the per-user run limit through the repository", () => {
+    it("reports too_many_runs from SQLSTATE 53400, then frees a slot", async () => {
+        const runIds = [await begin(), await begin(), await begin()];
+        const params = async () => ({
+            workflowId: await newWorkflow(),
+            expectedRevision: 1,
+            input: "hi",
+            idempotencyKey: newKey(),
+        });
+
+        await expect(startWorkflowRun(owner, await params())).rejects.toMatchObject({
+            kind: "too_many_runs",
+        });
+        expect(
+            (await db.query("select 1 from public.workflow_runs")).rows,
+        ).toHaveLength(3);
+
+        // Ending one run releases its slot.
+        await db.query(
+            `update public.workflow_runs
+             set status = 'failed', error_code = 'X', error_message = 'x',
+                 completed_at = clock_timestamp()
+             where id = $1`,
+            [runIds[0]],
+        );
+        await expect(startWorkflowRun(owner, await params())).resolves.toMatchObject({
+            created: true,
+        });
+    });
+
+    it("returns the original run for a repeated key at the limit", async () => {
+        const params = {
+            workflowId: await newWorkflow(),
+            expectedRevision: 1,
+            input: "hi",
+            idempotencyKey: newKey(),
+        };
+        const original = await startWorkflowRun(owner, params);
+        await begin();
+        await begin();
+
+        await expect(startWorkflowRun(owner, params)).resolves.toEqual({
+            runId: original.runId,
+            status: "running",
+            created: false,
+        });
+    });
+});
+
+describe("the per-user rate limit through the repository", () => {
+    const params = async () => ({
+        workflowId: await newWorkflow(),
+        expectedRevision: 1,
+        input: "hi",
+        idempotencyKey: newKey(),
+    });
+    const end = (runId: string) =>
+        db.query(
+            `update public.workflow_runs
+             set status = 'failed', error_code = 'X', error_message = 'x',
+                 completed_at = clock_timestamp()
+             where id = $1`,
+            [runId],
+        );
+
+    it("reports rate_limited from SQLSTATE 54429, apart from too_many_runs", async () => {
+        const ids: string[] = [];
+        for (let i = 0; i < 10; i += 1) {
+            const id = await begin();
+            await end(id);
+            ids.push(id);
+        }
+
+        expect(await kindOf(startWorkflowRun(owner, await params()))).toBe("rate_limited");
+        expect(
+            (await db.query("select 1 from public.workflow_runs")).rows,
+        ).toHaveLength(10);
+
+        // Not a limit on running runs: those are all ended.
+        await db.query(
+            "update public.workflow_runs set created_at = now() - interval '11 minutes' where id = $1",
+            [ids[0]],
+        );
+        await expect(startWorkflowRun(owner, await params())).resolves.toMatchObject({
+            created: true,
+        });
+    });
+
+    it("answers a repeated key at the limit with the original run", async () => {
+        const first = await params();
+        const original = await startWorkflowRun(owner, first);
+        await end(original.runId);
+        for (let i = 0; i < 9; i += 1) await end(await begin());
+        expect(await kindOf(startWorkflowRun(owner, await params()))).toBe("rate_limited");
+
+        await expect(startWorkflowRun(owner, first)).resolves.toEqual({
+            runId: original.runId,
+            status: "failed",
+            created: false,
+        });
+    });
+});
+
+describe("finding the running run through the repository", () => {
+    it("returns the run that is running, with only what reconnecting needs", async () => {
+        const workflowId = await newWorkflow();
+        const runId = await begin(workflowId);
+
+        const active = await getActiveWorkflowRun(owner, OWNER, workflowId);
+
+        expect(active).toEqual({
+            id: runId,
+            status: "running",
+            workflowRevision: 1,
+            startedAt: expect.stringMatching(/Z$/),
+        });
+        expect(Object.keys(active ?? {}).sort()).toEqual([
+            "id",
+            "startedAt",
+            "status",
+            "workflowRevision",
+        ]);
+    });
+
+    it("returns null when nothing is running, and once the run has ended", async () => {
+        const workflowId = await newWorkflow();
+        expect(await getActiveWorkflowRun(owner, OWNER, workflowId)).toBeNull();
+
+        const runId = await begin(workflowId);
+        await db.query(
+            `update public.workflow_runs
+             set status = 'failed', error_code = 'X', error_message = 'x',
+                 completed_at = clock_timestamp()
+             where id = $1`,
+            [runId],
+        );
+
+        expect(await getActiveWorkflowRun(owner, OWNER, workflowId)).toBeNull();
+    });
+
+    it("still returns a run that looks dead: only recovery ends it", async () => {
+        const workflowId = await newWorkflow();
+        const runId = await begin(workflowId);
+        await silentFor(runId, "3 hours");
+
+        expect(await getActiveWorkflowRun(owner, OWNER, workflowId)).toMatchObject({
+            id: runId,
+        });
+        expect((await readRun(runId)).status).toBe("running");
+    });
+
+    it("writes nothing", async () => {
+        const workflowId = await newWorkflow();
+        await begin(workflowId);
+        const snapshot = async () =>
+            (
+                await db.query<{ hash: string }>(
+                    "select md5(string_agg(r::text, '|' order by id)) as hash from public.workflow_runs r",
+                )
+            ).rows[0].hash;
+        const before = await snapshot();
+
+        await getActiveWorkflowRun(owner, OWNER, workflowId);
+
+        expect(await snapshot()).toBe(before);
+    });
+
+    it("never shows another user's run, or whether their workflow exists", async () => {
+        const theirs = await newWorkflow(engine.linear, OTHER);
+        await startWorkflowRun(other, {
+            workflowId: theirs,
+            expectedRevision: 1,
+            input: "hi",
+            idempotencyKey: newKey(),
+        });
+
+        expect(await kindOf(getActiveWorkflowRun(owner, OWNER, theirs))).toBe("not_found");
+        expect(await kindOf(getActiveWorkflowRun(owner, OWNER, crypto.randomUUID()))).toBe("not_found");
+        expect(await kindOf(getActiveWorkflowRun(owner, OWNER, "nope"))).toBe("not_found");
+        // Even with the right workflow ID, the other user's client sees it.
+        expect(await getActiveWorkflowRun(other, OTHER, theirs)).not.toBeNull();
+        // And asking as the other user with the owner's ID reveals nothing.
+        expect(await kindOf(getActiveWorkflowRun(other, OWNER, theirs))).toBe("not_found");
+    });
+
+    it("answers not_found for a workflow that has been deleted", async () => {
+        const workflowId = await newWorkflow();
+        await begin(workflowId);
+        await db.query("delete from public.workflows where id = $1", [workflowId]);
+
+        expect(await kindOf(getActiveWorkflowRun(owner, OWNER, workflowId))).toBe("not_found");
+    });
 });
 
 describe("the repository starts runs through the real function", () => {

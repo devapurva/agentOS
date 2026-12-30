@@ -44,3 +44,9 @@ next-env.d.ts
 # AI configuration and instructions
 CLAUDE.md
 .claude/
+
+# playwright
+/e2e/.auth/
+/e2e/.output/
+/test-results/
+/playwright-report/

@@ -12,6 +12,13 @@ export type AIProviderOptions = {
     maxOutputTokens?: number;
     structuredResponses?: boolean;
     messages?: AIConversationMessage[];
+    /**
+     * Stops the request when aborted. The provider then rejects with an
+     * AIProviderError of kind "cancelled", which is not the kind used for the
+     * provider's own time limit. Providers may still bill for work already
+     * started: aborting only stops waiting for it.
+     */
+    signal?: AbortSignal;
 };
 
 export type AIUsage = {

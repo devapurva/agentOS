@@ -21,6 +21,7 @@ import {
     type WorkflowRun,
     type WorkflowRunCancelState,
     type WorkflowRunErrorKind,
+    type ActiveWorkflowRun,
     type WorkflowRunSnapshot,
     type WorkflowRunStatus,
 } from "@/features/workflows/workflows-runs-data";
@@ -54,6 +55,10 @@ const sqlstateKinds: Record<
         P0002: "not_found",
         "55000": "stale_revision",
         "23505": "already_running",
+        // configuration_limit_exceeded: the per-user cap on running runs.
+        "53400": "too_many_runs",
+        // The per-user rate limit on creating runs.
+        "54429": "rate_limited",
     },
     append: {
         "28000": "unauthenticated",
@@ -72,6 +77,8 @@ const messages: Record<WorkflowRunErrorKind, string> = {
     not_found: "The workflow run was not found.",
     stale_revision: "The workflow has changed.",
     already_running: "The workflow is already running.",
+    too_many_runs: "Too many workflow runs are running.",
+    rate_limited: "Too many workflow runs were started recently.",
     run_ended: "The workflow run has already ended.",
     out_of_sequence: "The run event is out of sequence.",
     invalid_event: "The run event was refused.",
@@ -193,10 +200,18 @@ const eventRowSchema = z.strictObject({
     created_at: timestamp,
 });
 
+const activeRowSchema = z.strictObject({
+    id: uuid,
+    status,
+    workflow_revision: z.int().min(1),
+    started_at: timestamp,
+});
+
 const RUN_COLUMNS =
     "id,workflow_id,workflow_name,workflow_revision,status,outputs,error_code,error_message,cancel_requested_at,heartbeat_at,last_seq,created_at,started_at,completed_at";
 const SNAPSHOT_COLUMNS =
     "id,workflow_id,workflow_revision,definition,input,status,last_seq";
+const ACTIVE_COLUMNS = "id,status,workflow_revision,started_at";
 const CANCEL_COLUMNS = "status,cancel_requested_at";
 const EVENT_COLUMNS = "run_id,seq,type,node_id,payload,created_at";
 
@@ -362,6 +377,50 @@ export async function getWorkflowRun(
         createdAt: row.created_at,
         startedAt: row.started_at,
         completedAt: row.completed_at,
+    };
+}
+
+/**
+ * The run of this workflow that is running, or null. A workflow has at most
+ * one, which the database guarantees. Only what is needed to reconnect to it
+ * is read: neither the definition nor the input. It throws not_found for a
+ * workflow that is not the user's, so that nothing is learned about others.
+ * Read only.
+ */
+export async function getActiveWorkflowRun(
+    supabase: WorkflowsSupabaseClient,
+    userId: string,
+    workflowId: string,
+): Promise<ActiveWorkflowRun | null> {
+    if (!isUuid(workflowId)) throw fail("not_found");
+    const workflow = await call<unknown>("load", () =>
+        supabase
+            .from("workflows")
+            .select("id")
+            .eq("id", workflowId)
+            .eq("user_id", userId)
+            .maybeSingle()
+            .overrideTypes<unknown, { merge: false }>(),
+    );
+    if (workflow === null) throw fail("not_found");
+
+    const row = await call<unknown>("load", () =>
+        supabase
+            .from("workflow_runs")
+            .select(ACTIVE_COLUMNS)
+            .eq("workflow_id", workflowId)
+            .eq("user_id", userId)
+            .eq("status", "running")
+            .maybeSingle()
+            .overrideTypes<unknown, { merge: false }>(),
+    );
+    if (row === null) return null;
+    const parsed = parseRow("load", activeRowSchema, row);
+    return {
+        id: parsed.id,
+        status: parsed.status as WorkflowRunStatus,
+        workflowRevision: parsed.workflow_revision,
+        startedAt: parsed.started_at,
     };
 }
 

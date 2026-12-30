@@ -242,6 +242,11 @@ describe("SQLSTATE mapping", () => {
         ["start", start, "P0002", "not_found"],
         ["start", start, "55000", "stale_revision"],
         ["start", start, "23505", "already_running"],
+        ["start", start, "53400", "too_many_runs"],
+        ["start", start, "54429", "rate_limited"],
+        // The code of the event-size limit is not the rate limit's.
+        ["start", start, "54000", "query_failed"],
+        ["append", append, "54429", "query_failed"],
         ["start", start, "23514", "query_failed"],
         ["append", append, "28000", "unauthenticated"],
         ["append", append, "P0002", "not_found"],

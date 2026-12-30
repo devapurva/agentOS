@@ -50,6 +50,14 @@ export type WorkflowRun = {
     completedAt: string | null;
 };
 
+/** Just enough of a running run to reconnect to it. */
+export type ActiveWorkflowRun = {
+    id: string;
+    status: WorkflowRunStatus;
+    workflowRevision: number;
+    startedAt: string;
+};
+
 /** What an execution needs: the workflow exactly as the run started it. */
 export type WorkflowRunSnapshot = {
     id: string;
@@ -75,6 +83,10 @@ export type WorkflowRunErrorKind =
     | "stale_revision"
     /** start: the workflow already has a running run. */
     | "already_running"
+    /** start: the user already has the most runs allowed at once. */
+    | "too_many_runs"
+    /** start: the user has created the most runs allowed in the window. */
+    | "rate_limited"
     /** append: the run has already ended. */
     | "run_ended"
     | "out_of_sequence"

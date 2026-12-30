@@ -4,6 +4,7 @@ import {
     type NodeOutput,
     type WorkflowEvent,
 } from "@/features/workflows/engine/events";
+import { boundNodeError } from "@/features/workflows/engine/errors";
 import { compareIds } from "@/features/workflows/engine/order";
 import {
     checkReadiness,
@@ -131,12 +132,13 @@ async function executeNode(
 }
 
 function describeError(error: unknown) {
-    // Only messages written to be shown are kept; others may contain secrets.
-    return error instanceof NodeExecutionError &&
-        isStorableText(error.code) &&
-        isStorableText(error.message)
-        ? { code: error.code, message: error.message }
-        : { code: "NODE_FAILED", message: "The node could not be completed." };
+    // Only a NodeExecutionError is trusted for its code, and even its message
+    // is cleaned and cut: a handler decides what is said, not how much.
+    return boundNodeError(
+        error instanceof NodeExecutionError
+            ? { code: error.code, message: error.message }
+            : null,
+    );
 }
 
 /**

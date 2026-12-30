@@ -12,7 +12,11 @@ import type {
 const REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_MODEL = "gemini-3.8-flash";
 
-function getProviderError(error: unknown) {
+function getProviderError(error: unknown, signal?: AbortSignal) {
+    // Checked first: an abort from the caller surfaces as an AbortError, which
+    // would otherwise be taken for the provider's own timeout.
+    if (signal?.aborted) return new AIProviderError("cancelled");
+
     if (error instanceof ApiError) {
         if (error.status === 429) return new AIProviderError("rate_limit");
         if (error.status === 408 || error.status === 504) {
@@ -91,6 +95,10 @@ export class GeminiAIProvider implements AIProvider {
         prompt: string,
         options?: AIProviderOptions,
     ): Promise<AIProviderResult> {
+        const signal = options?.signal;
+        // No request is made for a caller that has already given up.
+        if (signal?.aborted) throw new AIProviderError("cancelled");
+
         try {
             const contents = options?.messages?.length
                 ? [
@@ -115,16 +123,20 @@ export class GeminiAIProvider implements AIProvider {
                         timeout: REQUEST_TIMEOUT_MS,
                         retryOptions: { attempts: 1 },
                     },
+                    ...(signal ? { abortSignal: signal } : {}),
                 },
             });
+            // A response that lands after the caller gave up is discarded.
+            if (signal?.aborted) throw new AIProviderError("cancelled");
             const text = response.text?.trim();
 
             if (!text) throw new AIProviderError("empty_response");
 
             return { text, usage: getUsage(response.usageMetadata) };
         } catch (error) {
+            if (signal?.aborted) throw new AIProviderError("cancelled");
             if (error instanceof AIProviderError) throw error;
-            throw getProviderError(error);
+            throw getProviderError(error, signal);
         }
     }
 }

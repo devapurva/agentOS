@@ -7,7 +7,15 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+    afterAll,
+    beforeAll,
+    beforeEach,
+    describe,
+    expect,
+    it,
+    vi,
+} from "vitest";
 import {
     workflowEventSchema,
     type WorkflowEvent,
@@ -42,6 +50,7 @@ const workflowMigrations = [
     "20261230000000_workflows.sql",
     "20261231000000_workflow_node_config.sql",
     "20270101000000_workflow_runs.sql",
+    "20270102000000_workflow_run_concurrency_limit.sql",
 ];
 const migrations = [...earlierMigrations, ...workflowMigrations];
 
@@ -85,6 +94,19 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(() => db.close());
+
+// Runs left by one test would count against the per-user limits of the next:
+// the ones still running against the concurrency limit, and every recent one
+// against the rate limit. Running ones are removed and the rest are made old,
+// because some suites keep runs made once for all their tests. The limits
+// themselves are tested in "the per-user limit on running runs" and "the
+// per-user rate limit".
+beforeEach(async () => {
+    await db.exec("delete from public.workflow_runs where status = 'running'");
+    await db.exec(
+        "update public.workflow_runs set created_at = created_at - interval '1 day'",
+    );
+});
 
 const node = (id: string, type = "agent", label = "L") => ({
     id,
@@ -838,6 +860,7 @@ const NOT_READY = "55000";
 const UNIQUE_VIOLATION = "23505";
 const OUT_OF_SEQUENCE = "22023";
 const LIMIT_EXCEEDED = "54000";
+const TOO_MANY_RUNS = "53400";
 const DENIED = "42501";
 
 const owner = runsApi(OWNER);
@@ -2193,5 +2216,348 @@ describe("workflows privileges", () => {
             query("delete from public.workflows"),
         );
         expect(deleted.affectedRows).toBe(1);
+    });
+});
+
+describe("the per-user limit on running runs", () => {
+    const LIMIT = 3;
+    const startMany = async (api: ReturnType<typeof runsApi>, count: number) => {
+        const ids: string[] = [];
+        for (let i = 0; i < count; i += 1) {
+            ids.push((await api.start(await newWorkflowFor(api))).run_id);
+        }
+        return ids;
+    };
+    // Each workflow may have one running run, so every start needs its own.
+    const newWorkflowFor = async (api: ReturnType<typeof runsApi>) =>
+        (await insert(api === other ? OTHER : OWNER, engine.linear, "W")).rows[0]
+            .id as string;
+
+    it("states the limit the tests below assume", () => {
+        expect(
+            readMigration("20270102000000_workflow_run_concurrency_limit.sql"),
+        ).toContain(`max_running_runs constant integer := ${LIMIT};`);
+    });
+
+    it("allows the limit and refuses the next start, creating nothing", async () => {
+        await startMany(owner, LIMIT);
+        const before = await db.query(
+            "select 1 from public.workflow_runs where user_id = $1",
+            [OWNER],
+        );
+
+        expect(await outcome(owner.start(await newWorkflowFor(owner)))).toBe(
+            TOO_MANY_RUNS,
+        );
+
+        const after = await db.query(
+            "select 1 from public.workflow_runs where user_id = $1",
+            [OWNER],
+        );
+        expect(after.rows).toHaveLength(before.rows.length);
+    });
+
+    it("counts per user", async () => {
+        await startMany(owner, LIMIT);
+
+        expect(await outcome(other.start(await newWorkflowFor(other)))).toBe(
+            "ok",
+        );
+    });
+
+    it("frees a slot when a run ends", async () => {
+        const [first] = await startMany(owner, LIMIT);
+        await owner.append(first, started(first));
+        await owner.append(first, failed(first, 2, "NODE_FAILED"));
+
+        expect(await outcome(owner.start(await newWorkflowFor(owner)))).toBe(
+            "ok",
+        );
+        expect(await outcome(owner.start(await newWorkflowFor(owner)))).toBe(
+            TOO_MANY_RUNS,
+        );
+    });
+
+    it("does not count ended runs", async () => {
+        for (const id of await startMany(owner, LIMIT)) {
+            await owner.append(id, started(id));
+            await owner.append(id, failed(id, 2, "NODE_FAILED"));
+        }
+
+        expect(await startMany(owner, LIMIT)).toHaveLength(LIMIT);
+    });
+
+    it("returns the original run for a repeated key even at the limit", async () => {
+        const workflowId = await newWorkflowFor(owner);
+        const key = crypto.randomUUID();
+        const original = await owner.start(workflowId, key);
+        await startMany(owner, LIMIT - 1);
+
+        const repeat = await owner.start(workflowId, key);
+
+        expect(repeat).toMatchObject({ run_id: original.run_id, created: false });
+    });
+
+    it("reports a workflow that does not exist before the limit", async () => {
+        await startMany(owner, LIMIT);
+
+        expect(await outcome(owner.start(crypto.randomUUID()))).toBe(NOT_FOUND);
+    });
+
+    it("still refuses anonymous callers", async () => {
+        expect(await outcome(anon.start(crypto.randomUUID()))).toBe(DENIED);
+    });
+
+    it("serialises a user's starts before counting", async () => {
+        // PGlite has one connection, so a race cannot be run here, and this
+        // only checks the order of the steps in the function's source: the
+        // transaction-scoped lock, a second look for the key, the count and
+        // then the insert. The comments are stripped so that they cannot
+        // satisfy it.
+        const { rows } = await db.query<{ source: string }>(
+            "select prosrc as source from pg_proc where proname = 'start_workflow_run'",
+        );
+        const source = rows[0].source.replace(/--.*$/gm, "");
+        const lookup = "runs.idempotency_key = p_idempotency_key";
+        const first = source.indexOf(lookup);
+        const lock = source.indexOf("pg_catalog.pg_advisory_xact_lock");
+        const second = source.indexOf(lookup, lock);
+        const count = source.indexOf("pg_catalog.count(*)");
+        const inserted = source.indexOf("insert into public.workflow_runs");
+
+        expect(first).toBeGreaterThan(-1);
+        expect(lock).toBeGreaterThan(first);
+        expect(second).toBeGreaterThan(lock);
+        expect(count).toBeGreaterThan(second);
+        expect(inserted).toBeGreaterThan(count);
+        expect(source).toContain("caller::text");
+    });
+
+    it("documents the isolation level it depends on", () => {
+        expect(
+            readMigration("20270102000000_workflow_run_concurrency_limit.sql"),
+        ).toContain("READ\n-- COMMITTED");
+    });
+});
+
+describe("the per-user rate limit", () => {
+    const LIMIT = 10;
+    const RATE_LIMITED = "54429";
+    const apiOf = (user: string) => (user === OWNER ? owner : other);
+
+    const workflowOf = async (user: string) =>
+        (await insert(user, engine.linear, "W")).rows[0].id as string;
+
+    /** Starts a run and ends it, so that it uses the rate and not concurrency. */
+    async function startAndEnd(user = OWNER) {
+        const api = apiOf(user);
+        const { run_id: runId } = await api.start(await workflowOf(user));
+        await api.append(runId, started(runId));
+        await api.append(runId, failed(runId, 2, "NODE_FAILED"));
+        return runId;
+    }
+    async function fillWindow(user = OWNER, count = LIMIT) {
+        const ids: string[] = [];
+        for (let i = 0; i < count; i += 1) ids.push(await startAndEnd(user));
+        return ids;
+    }
+    const age = (runId: string, interval: string) =>
+        db.query(
+            "update public.workflow_runs set created_at = now() - $2::interval where id = $1",
+            [runId, interval],
+        );
+    const countRuns = async (user = OWNER) =>
+        (
+            await db.query<{ n: number }>(
+                // Earlier tests' runs have been made old by beforeEach.
+                `select count(*)::int as n from public.workflow_runs
+                 where user_id = $1 and created_at > now() - interval '1 hour'`,
+                [user],
+            )
+        ).rows[0].n;
+
+    it("states the limits the tests below assume", () => {
+        const sql = readMigration(
+            "20270102000000_workflow_run_concurrency_limit.sql",
+        );
+        expect(sql).toContain(`max_runs_per_window constant integer := ${LIMIT};`);
+        expect(sql).toContain("rate_window constant interval := interval '10 minutes';");
+        expect(sql).toContain("errcode = '54429'");
+    });
+
+    it("allows 10 runs in the window and refuses the 11th, creating nothing", async () => {
+        await fillWindow();
+
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+        expect(await countRuns()).toBe(LIMIT);
+    });
+
+    it("counts ended runs as well as running ones", async () => {
+        // Ten ended runs, none running: only the rate can be what refuses.
+        await fillWindow();
+        const { rows } = await db.query(
+            "select 1 from public.workflow_runs where status = 'running'",
+        );
+        expect(rows).toHaveLength(0);
+
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+    });
+
+    it("does not count a refused start, so the refusal does not extend itself", async () => {
+        const ids = await fillWindow();
+        for (let i = 0; i < 3; i += 1) {
+            expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+                RATE_LIMITED,
+            );
+        }
+        expect(await countRuns()).toBe(LIMIT);
+
+        await age(ids[0], "11 minutes");
+
+        // One slot frees up when the oldest leaves the window: not three.
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe("ok");
+    });
+
+    it("lets runs leave the window, at 10 minutes", async () => {
+        const ids = await fillWindow();
+        await age(ids[0], "9 minutes");
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+
+        await age(ids[0], "11 minutes");
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe("ok");
+        // That start took the slot again.
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+    });
+
+    it("frees every slot once the whole window has passed", async () => {
+        for (const id of await fillWindow()) await age(id, "11 minutes");
+
+        for (let i = 0; i < 3; i += 1) {
+            expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe("ok");
+        }
+    });
+
+    it("returns the original run for a repeated key, at the limit", async () => {
+        await fillWindow(OWNER, LIMIT - 1);
+        const workflowId = await workflowOf(OWNER);
+        const key = crypto.randomUUID();
+        const original = await owner.start(workflowId, key);
+        // The window is now full.
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+
+        const repeat = await owner.start(workflowId, key);
+
+        expect(repeat).toMatchObject({ run_id: original.run_id, created: false });
+        expect(await countRuns()).toBe(LIMIT);
+    });
+
+    it("returns the original run even when its workflow has since gone", async () => {
+        const workflowId = await workflowOf(OWNER);
+        const key = crypto.randomUUID();
+        const original = await owner.start(workflowId, key);
+        await fillWindow(OWNER, LIMIT - 1);
+        await db.query("delete from public.workflows where id = $1", [workflowId]);
+
+        expect(await owner.start(workflowId, key)).toMatchObject({
+            run_id: original.run_id,
+            created: false,
+        });
+    });
+
+    it("counts runs of workflows that were deleted", async () => {
+        await fillWindow();
+        await db.query("delete from public.workflows where user_id = $1", [OWNER]);
+
+        expect(await countRuns()).toBe(LIMIT);
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+    });
+
+    it("keeps a separate window for each user", async () => {
+        await fillWindow(OWNER);
+
+        expect(await outcome(other.start(await workflowOf(OTHER)))).toBe("ok");
+        expect(await countRuns(OTHER)).toBe(1);
+    });
+
+    it("checks the concurrency limit first, and keeps both limits", async () => {
+        // Seven ended and three running: both limits are reached together.
+        await fillWindow(OWNER, LIMIT - 3);
+        const running: string[] = [];
+        for (let i = 0; i < 3; i += 1) {
+            running.push((await owner.start(await workflowOf(OWNER))).run_id);
+        }
+
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            TOO_MANY_RUNS,
+        );
+
+        // Ending the three leaves the rate as the only thing in the way.
+        for (const id of running) {
+            await owner.append(id, started(id));
+            await owner.append(id, failed(id, 2, "NODE_FAILED"));
+        }
+        expect(await outcome(owner.start(await workflowOf(OWNER)))).toBe(
+            RATE_LIMITED,
+        );
+        expect(await countRuns()).toBe(LIMIT);
+    });
+
+    it("does not let a refused start use any capacity of the other limit", async () => {
+        await fillWindow();
+        const before = await countRuns();
+
+        await outcome(owner.start(await workflowOf(OWNER)));
+
+        // Refused for the rate: nothing running was created either.
+        expect(await countRuns()).toBe(before);
+        const { rows } = await db.query(
+            "select 1 from public.workflow_runs where status = 'running'",
+        );
+        expect(rows).toHaveLength(0);
+    });
+
+    it("is refused to anonymous callers, and leaves the other functions' errors alone", async () => {
+        expect(await outcome(anon.start(crypto.randomUUID()))).toBe(DENIED);
+        expect(await outcome(owner.start(crypto.randomUUID()))).toBe(NOT_FOUND);
+    });
+
+    it("takes the lock before it counts anything, and counts after looking for the key again", async () => {
+        // Order of the statements only: PGlite has one connection, so it
+        // cannot show two starts waiting for each other.
+        const { rows } = await db.query<{ source: string }>(
+            "select prosrc as source from pg_proc where proname = 'start_workflow_run'",
+        );
+        const source = rows[0].source.replace(/--.*$/gm, "");
+        const lookup = "runs.idempotency_key = p_idempotency_key";
+        const lock = source.indexOf("pg_catalog.pg_advisory_xact_lock");
+        const second = source.indexOf(lookup, lock);
+        const concurrency = source.indexOf("running.status = 'running'");
+        const rate = source.indexOf("recent.created_at");
+        const inserted = source.indexOf("insert into public.workflow_runs");
+
+        expect(lock).toBeGreaterThan(-1);
+        expect(second).toBeGreaterThan(lock);
+        expect(concurrency).toBeGreaterThan(second);
+        expect(rate).toBeGreaterThan(concurrency);
+        expect(inserted).toBeGreaterThan(rate);
+    });
+
+    it("has an index for the rate count", async () => {
+        const { rows } = await db.query<{ indexdef: string }>(
+            "select indexdef from pg_indexes where indexname = 'workflow_runs_user_id_created_at_idx'",
+        );
+        expect(rows[0]?.indexdef).toContain("(user_id, created_at DESC)");
     });
 });

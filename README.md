@@ -46,6 +46,35 @@ npm start         # Serve the production build (after npm run build)
 
 Open <http://localhost:3000> after starting the development server. The root route redirects to `/dashboard`, which requires authentication.
 
+## End-to-end tests
+
+Browser tests use [Playwright](https://playwright.dev) (Chromium) and live in `e2e/`.
+
+```sh
+npx playwright install chromium   # once per machine
+npm run test:e2e                  # run the suite headless
+npm run test:e2e:ui               # interactive runner
+npx playwright show-report e2e/.output/report   # last HTML report
+```
+
+**Required environment** (shell or `.env.local`-independent; never commit them):
+
+| Variable | Purpose |
+| --- | --- |
+| `E2E_USER_EMAIL`, `E2E_USER_PASSWORD` | A **dedicated** test account in the Supabase project the app is configured for. Do not use a personal account: the logout test ends all of the account's sessions. |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | As for development; read from `.env.local` by the app. |
+| `E2E_PORT` (optional) | Port of the server Playwright starts. Default `3100`. |
+| `E2E_BASE_URL` (optional) | Test an app that is already running; no server is started. **That server is not isolated: Playwright cannot force execution off or the mock AI provider, so use it only against a deployment where they are already set.** |
+
+Playwright always starts its own server (it never reuses one already on the port, so stop any other process on `E2E_PORT`) and runs `next dev` (or `next build && next start` when `CI` is set) with `WORKFLOW_EXECUTION_ENABLED=false`, `AI_PROVIDER=mock` and an empty `GEMINI_API_KEY`, so no run executes and no model is called.
+
+How it works:
+
+- **Real sign-in.** The `setup` project signs in once through the login form and keeps the session in `e2e/.auth/` (git-ignored). There is no test-only endpoint and no auth bypass, and no service-role key is used.
+- **Isolated data.** Each test creates its own workflow named `[e2e] ...` through the UI and deletes it, by exact name, through the delete dialog. Delete refuses any name without the prefix. A crashed run can leave `[e2e]` workflows behind in the test account; delete them from the Workflows page.
+- **Deterministic runs.** Starting, polling and cancelling a run are answered by `page.route` mocks (`e2e/support/run-api-mock.ts`). The server's engine and database behaviour are covered by the Vitest and PGlite tests, not here.
+- **Projects.** `anonymous` (protected routes, needs no account), `chromium` (signed-in tests), and `session` (login/logout), which runs last because logging out ends every session of the account.
+
 ## Supabase database foundation
 
 The browser and server Supabase clients use the public project URL and publishable key. Define these variables in the ignored `.env.local` file; use your Supabase project's values locally, and never put credentials in this README or commit them:
@@ -101,6 +130,19 @@ The separate migration `supabase/migrations/20261222010000_create_profile_on_sig
 `supabase/migrations/20270101000000_workflow_runs.sql` creates `workflow_runs` and `workflow_run_events`, the storage for workflow execution history. Signed-in users can read their own rows; all writes go through the migration's database functions. Nothing in the application uses it yet.
 
 It is not applied automatically and requires `20261230000000_workflows.sql` and `20261231000000_workflow_node_config.sql` to have been applied first. Review it, then run it once in the Supabase SQL Editor.
+
+### Workflow run limits migration
+
+`supabase/migrations/20270102000000_workflow_run_concurrency_limit.sql` replaces `start_workflow_run` so that the database enforces two per-user limits atomically: at most 3 runs running at once, and at most 10 runs created in any 10 minutes. A repeated idempotency key returns its original run and uses no slot. It requires `20270101000000_workflow_runs.sql` and is not applied automatically; review it and run it once in the SQL Editor. It must be applied by the same role that applied the runs migration, and the function must not be called from a REPEATABLE READ or SERIALIZABLE transaction (the Data API uses READ COMMITTED). `npm run test:db` checks the counts, the window and the error codes, but PGlite has one connection, so it cannot show two simultaneous starts being serialised; that needs a test with two real connections.
+
+### Running workflows: deployment checklist
+
+Starting a run is switched off unless `WORKFLOW_EXECUTION_ENABLED` is exactly `true`. Do not set it until every item below is true.
+
+1. Both workflow-run migrations above are applied, and the limits are checked against the real database.
+2. Recovery works there: a run that stopped can be marked interrupted (`POST /api/workflows/[id]/runs/[runId]/recover`), after which its workflow and the user's capacity are free again.
+3. The hosting platform allows the execution to finish. A run executes after its response, with `after()`, in the same invocation, so the platform stops it at the route's `maxDuration`. `src/app/api/workflows/[id]/runs/route.ts` exports `maxDuration = 300`, the longest that Vercel Hobby and Pro both allow (confirm in the project's Vercel Functions settings that 300 seconds is permitted for the plan). The executor stops earlier: `WORKFLOW_RUN_TIMEOUT_MS` is 240 seconds by default, and a caller may set `timeoutMs` to at most `WORKFLOW_RUN_MAX_TIMEOUT_MS`, 270 seconds, so at least 30 seconds remain to record the outcome. The executor's timer starts once the run exists, after authentication and the start call, so the margin also covers that work. A run that is still cut off by the platform is left running and has to be recovered. On a platform with a lower limit, lower these values and `maxDuration` together; for longer runs use a background job.
+4. A request rate limit in front of the API (per IP) is still the platform's job. The database limits above bound what one signed-in user can create, not what anyone can send.
 
 ### Verify tables and RLS
 

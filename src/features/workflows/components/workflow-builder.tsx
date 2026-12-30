@@ -7,6 +7,13 @@ import {
     BuilderStoreContext,
     useBuilderStore,
 } from "@/features/workflows/builder/builder-store-context";
+import { RunPanel } from "@/features/workflows/components/run-panel";
+import { createRunApi } from "@/features/workflows/run/run-api";
+import {
+    createBrowserRunStorage,
+    createRunStore,
+} from "@/features/workflows/run/run-store";
+import { RunStoreContext } from "@/features/workflows/run/run-store-context";
 import { WorkflowCanvas } from "@/features/workflows/components/workflow-canvas";
 import { WorkflowToolbar } from "@/features/workflows/components/workflow-toolbar";
 import { saveWorkflowAction } from "@/features/workflows/workflows-actions";
@@ -18,6 +25,23 @@ import type {
 /** Render with `key={workflow.id}` so each workflow gets its own store. */
 export function WorkflowBuilder({ workflow }: { workflow: Workflow }) {
     const [store] = useState(() => createBuilderStore(workflow));
+    // The state of the run being watched is kept apart from the workflow's, so
+    // that nothing that happens to a run can mark the workflow unsaved.
+    const [runStore] = useState(() =>
+        createRunStore({
+            workflowId: workflow.id,
+            api: createRunApi(),
+            getRevision: () => store.getState().revision,
+            storage: createBrowserRunStorage(workflow.id),
+        }),
+    );
+
+    // Picks up the run remembered for this workflow, and stops all polling when
+    // the builder goes away. Leaving never stops the run on the server.
+    useEffect(() => {
+        runStore.getState().resume();
+        return () => runStore.getState().dispose();
+    }, [runStore]);
 
     // Next.js can keep this page mounted while it is hidden, so returning to
     // it may deliver a newer version to a store that already exists.
@@ -58,17 +82,20 @@ export function WorkflowBuilder({ workflow }: { workflow: Workflow }) {
 
     return (
         <BuilderStoreContext.Provider value={store}>
-            <ReactFlowProvider>
-                {/* 11rem is the shell's header plus the page padding. */}
-                <div className="flex h-[calc(100dvh-11rem)] min-h-[34rem] min-w-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-card">
-                    <WorkflowToolbar
-                        name={workflow.name}
-                        onSave={() => void save()}
-                    />
-                    <SaveProblem />
-                    <WorkflowCanvas />
-                </div>
-            </ReactFlowProvider>
+            <RunStoreContext.Provider value={runStore}>
+                <ReactFlowProvider>
+                    {/* 11rem is the shell's header plus the page padding. */}
+                    <div className="flex h-[calc(100dvh-11rem)] min-h-[34rem] min-w-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-card">
+                        <WorkflowToolbar
+                            name={workflow.name}
+                            onSave={() => void save()}
+                        />
+                        <SaveProblem />
+                        <WorkflowCanvas />
+                        <RunPanel />
+                    </div>
+                </ReactFlowProvider>
+            </RunStoreContext.Provider>
         </BuilderStoreContext.Provider>
     );
 }
