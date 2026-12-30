@@ -1,4 +1,16 @@
+import { loadEnvConfig } from "@next/env";
 import { defineConfig, devices } from "@playwright/test";
+
+// Playwright does not read .env files. Load them the way Next.js does, before
+// anything below (or any test file) reads process.env. Variables that are
+// already set, such as CI secrets, are never overwritten. Playwright sets
+// NODE_ENV=test, and Next.js skips .env.local in that mode, so load as it does
+// for development (or production on CI) and restore NODE_ENV afterwards.
+const env = process.env as Record<string, string | undefined>;
+const nodeEnv = env.NODE_ENV;
+delete env.NODE_ENV;
+loadEnvConfig(process.cwd(), !env.CI);
+if (nodeEnv !== undefined) env.NODE_ENV = nodeEnv;
 
 const PORT = Number(process.env.E2E_PORT ?? 3100);
 /** Set E2E_BASE_URL to test an app that is already running (no server is started). */

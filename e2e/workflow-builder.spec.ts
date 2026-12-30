@@ -59,10 +59,11 @@ test.describe("workflow builder", () => {
 
     test("refuses a connection that would break the graph's rules", async ({ page, workflow }) => {
         void workflow;
-        await addNode(page, "Input");
-        await addNode(page, "Output");
-        // Input has no input handle, so output → input cannot be drawn.
-        await connect(page, canvasNode(page, "Output").first(), canvasNode(page, "Input").first());
+        await addNode(page, "Tool");
+        // Dragging a node's output onto its own input would be a self-connection.
+        const tool = canvasNode(page, "Tool").first();
+        await connect(page, tool, tool);
+        await expect(page.getByText("A node can't connect to itself.")).toBeVisible();
         await expect(page.locator(".react-flow__edge")).toHaveCount(0);
     });
 

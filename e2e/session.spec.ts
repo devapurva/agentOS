@@ -5,9 +5,11 @@ test.describe("sign in and out", () => {
     test("a wrong password is refused without signing in", async ({ page }) => {
         await page.goto("/login");
         await page.getByLabel("Email").fill("nobody@example.invalid");
-        await page.getByLabel("Password").fill("not-a-real-password");
+        await page.getByLabel("Password", { exact: true }).fill("not-a-real-password");
         await page.getByRole("button", { name: "Sign in" }).click();
-        await expect(page.getByRole("alert")).toContainText(
+        await expect(
+            page.getByRole("alert").filter({ hasText: "We couldn't sign you in" }),
+        ).toContainText(
             "We couldn't sign you in",
         );
         await expect(page).toHaveURL(/\/login/);

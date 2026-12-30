@@ -144,7 +144,11 @@ test.describe("execution debugger (mocked run API)", () => {
         const ids = await buildSavedFlow(page);
         const all = successfulEvents(ids, INPUT, OUTPUT);
         let revision = 1;
-        let cancelled = false;
+        // The run's lifecycle after a stop: running, then running with the stop
+        // recorded, then cancelled once the test lets the "worker" notice it.
+        let cancelRequestedAt: string | null = null;
+        let workerStopped = false;
+        const stopRequestedAt = "2026-01-01T00:00:05.000Z";
 
         await mockRunApi(page, workflow.id, {
             start: (body) => {
@@ -152,7 +156,7 @@ test.describe("execution debugger (mocked run API)", () => {
                 return { status: 202, data: { runId: RUN_ID, status: "running" } };
             },
             cancel: () => {
-                cancelled = true;
+                cancelRequestedAt = stopRequestedAt;
                 return {
                     status: 202,
                     data: { runId: RUN_ID, status: "running", cancelRequested: true },
@@ -160,19 +164,16 @@ test.describe("execution debugger (mocked run API)", () => {
             },
             get: ({ afterSeq }) => ({
                 status: 200,
-                data: cancelled
-                    ? {
-                          run: runSummary(workflow.id, revision, "cancelled", 4, {
+                data: {
+                    run: workerStopped
+                        ? runSummary(workflow.id, revision, "cancelled", 4, {
                               errorCode: "RUN_CANCELLED",
                               errorMessage: "The run was cancelled.",
-                              cancelRequestedAt: "2026-01-01T00:00:05.000Z",
-                          }),
-                          events: eventsAfter(all.slice(0, 4), afterSeq),
-                      }
-                    : {
-                          run: runSummary(workflow.id, revision, "running", 4),
-                          events: eventsAfter(all.slice(0, 4), afterSeq),
-                      },
+                              cancelRequestedAt,
+                          })
+                        : runSummary(workflow.id, revision, "running", 4, { cancelRequestedAt }),
+                    events: eventsAfter(all.slice(0, 4), afterSeq),
+                },
             }),
         });
 
@@ -183,8 +184,13 @@ test.describe("execution debugger (mocked run API)", () => {
 
         await run.panel.getByRole("button", { name: "Stop run" }).click();
         await expect(run.panel.getByRole("button", { name: "Stop requested" })).toBeDisabled();
+        // Still running, with the stop recorded: the first status line is the run's.
+        await expect(run.panel.getByRole("status").first()).toContainText("Running");
+        await expect(run.panel.getByRole("status").first()).toContainText("Stop requested");
 
-        await expect(run.panel.getByRole("status")).toContainText("Cancelled");
+        // The run ends only when the next poll sees it stopped.
+        workerStopped = true;
+        await expect(run.panel.getByRole("status").first()).toContainText("Cancelled");
         await expect(run.panel.getByRole("alert")).toContainText("The run was cancelled.");
         await expect(run.panel.getByRole("button", { name: "Clear run" })).toBeVisible();
     });

@@ -76,10 +76,21 @@ export async function nodeId(node: Locator) {
     return id;
 }
 
-/** Drags from one node's output handle to another's input handle. */
+/**
+ * Drags from one node's output handle to another's input handle. Fails at once,
+ * saying which handle is missing, instead of waiting out the test timeout.
+ */
 export async function connect(page: Page, from: Locator, to: Locator) {
-    const source = await from.locator(".react-flow__handle.source").first().boundingBox();
-    const target = await to.locator(".react-flow__handle.target").first().boundingBox();
+    const sourceHandle = from.locator(".react-flow__handle.source").first();
+    const targetHandle = to.locator(".react-flow__handle.target").first();
+    if ((await sourceHandle.count()) === 0) {
+        throw new Error(`The node has no output (source) handle to drag from: ${from}`);
+    }
+    if ((await targetHandle.count()) === 0) {
+        throw new Error(`The node has no input (target) handle to drop on: ${to}`);
+    }
+    const source = await sourceHandle.boundingBox();
+    const target = await targetHandle.boundingBox();
     if (!source || !target) throw new Error("A connection handle is not visible.");
     await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
     await page.mouse.down();
