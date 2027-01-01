@@ -32,6 +32,15 @@ const failureSchema = z.strictObject({
 });
 
 const skipReasonSchema = z.enum(["branch_not_taken", "run_failed"]);
+const approvalDecisionSchema = z.enum(["approved", "rejected"]);
+/** Why a run stopped without ending: a requested pause or an approval. */
+const pauseReasonSchema = z.enum(["manual", "approval"]);
+/**
+ * Why a run went on: it was paused, or it was interrupted without warning and
+ * is being recovered. The second is the only way an in-flight node can start
+ * again.
+ */
+const resumeReasonSchema = z.enum(["paused", "interrupted"]);
 
 const envelope = {
     runId: z.string().min(1),
@@ -57,6 +66,18 @@ export const workflowEventSchema = z.discriminatedUnion("type", [
     }),
     z.strictObject({
         ...nodeEnvelope,
+        /** The node is started and now needs a person: its input is the content. */
+        type: z.literal("node.waiting"),
+        payload: z.strictObject({}),
+    }),
+    z.strictObject({
+        ...nodeEnvelope,
+        /** Recorded while the run is paused; the engine applies it on resume. */
+        type: z.literal("approval.decided"),
+        payload: z.strictObject({ decision: approvalDecisionSchema }),
+    }),
+    z.strictObject({
+        ...nodeEnvelope,
         type: z.literal("node.completed"),
         payload: z.strictObject({
             output: z.string(),
@@ -76,6 +97,16 @@ export const workflowEventSchema = z.discriminatedUnion("type", [
     }),
     z.strictObject({
         ...envelope,
+        type: z.literal("run.paused"),
+        payload: z.strictObject({ reason: pauseReasonSchema }),
+    }),
+    z.strictObject({
+        ...envelope,
+        type: z.literal("run.resumed"),
+        payload: z.strictObject({ reason: resumeReasonSchema }),
+    }),
+    z.strictObject({
+        ...envelope,
         type: z.literal("run.succeeded"),
         payload: z.strictObject({ outputs: z.array(nodeOutputSchema).min(1) }),
     }),
@@ -91,3 +122,6 @@ export type WorkflowEventType = WorkflowEvent["type"];
 export type NodeOutput = z.infer<typeof nodeOutputSchema>;
 export type NodeFailure = z.infer<typeof failureSchema>;
 export type SkipReason = z.infer<typeof skipReasonSchema>;
+export type ApprovalDecision = z.infer<typeof approvalDecisionSchema>;
+export type PauseReason = z.infer<typeof pauseReasonSchema>;
+export type ResumeReason = z.infer<typeof resumeReasonSchema>;

@@ -157,6 +157,31 @@ export function toTimeline(
                 };
             case "node.started":
                 return { ...base, nodeId: event.nodeId, summary: "Started" };
+            case "node.waiting":
+                return {
+                    ...base,
+                    nodeId: event.nodeId,
+                    summary: "Waiting for approval",
+                };
+            case "approval.decided":
+                return {
+                    ...base,
+                    nodeId: event.nodeId,
+                    summary:
+                        event.payload.decision === "approved"
+                            ? "Approved"
+                            : "Rejected",
+                };
+            case "run.paused":
+                return {
+                    ...base,
+                    summary:
+                        event.payload.reason === "approval"
+                            ? "Run paused for approval"
+                            : "Run paused",
+                };
+            case "run.resumed":
+                return { ...base, summary: "Run resumed" };
             case "node.completed":
                 return {
                     ...base,

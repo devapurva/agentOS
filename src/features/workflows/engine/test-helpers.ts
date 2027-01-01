@@ -1,10 +1,14 @@
 /** Builders shared by the engine tests. */
 import { vi } from "vitest";
 import type { WorkflowEvent } from "@/features/workflows/engine/events";
-import { runWorkflow } from "@/features/workflows/engine/run-workflow";
+import {
+    resumeWorkflow,
+    runWorkflow,
+} from "@/features/workflows/engine/run-workflow";
 import { runSimulatedTool } from "@/features/workflows/engine/tools";
 import type {
     NodeHandlers,
+    ResumeWorkflowOptions,
     RunWorkflowOptions,
 } from "@/features/workflows/engine/types";
 import type {
@@ -152,3 +156,53 @@ export const trace = (events: readonly WorkflowEvent[]) =>
     events.map((event) =>
         "nodeId" in event ? `${event.type}:${event.nodeId}` : event.type,
     );
+
+/** input -> agent -> approval -> tool -> output */
+export const approving = configured(
+    definition(
+        [
+            node("in", "input"),
+            node("ai", "agent"),
+            node("ok", "approval"),
+            node("up", "tool"),
+            node("out", "output"),
+        ],
+        [edge("in", "ai"), edge("ai", "ok"), edge("ok", "up"), edge("up", "out")],
+    ),
+    { ai: agent, up: { toolId: "uppercase" } },
+);
+
+/** The event a person's decision leaves in the history while a run is paused. */
+export const decision = (
+    events: readonly WorkflowEvent[],
+    nodeId: string,
+    choice: "approved" | "rejected",
+): WorkflowEvent => ({
+    runId: "run-1",
+    seq: events.length + 1,
+    timestamp: "2026-01-01T12:00:00.000Z",
+    type: "approval.decided",
+    nodeId,
+    payload: { decision: choice },
+});
+
+/** Resumes a stored history and returns what the resume added to it. */
+export async function resume(
+    events: readonly unknown[],
+    options: Partial<ResumeWorkflowOptions> = {},
+) {
+    const emitted: WorkflowEvent[] = [];
+    const result = await resumeWorkflow({
+        runId: "run-1",
+        definition: linear,
+        events,
+        handlers: fakeHandlers(),
+        onEvent: (event) => {
+            emitted.push(event);
+        },
+        now: clock(),
+        ...options,
+    });
+    // The engine has already validated the stored part, or thrown.
+    return { result, emitted, all: [...events, ...emitted] as WorkflowEvent[] };
+}

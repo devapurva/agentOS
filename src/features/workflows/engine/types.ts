@@ -8,8 +8,10 @@
 import type { ExecutionStatus } from "@/features/executions/executions-data";
 import type { ReadinessIssue } from "@/features/workflows/engine/readiness";
 import type {
+    ApprovalDecision,
     NodeFailure,
     NodeOutput,
+    PauseReason,
     SkipReason,
     WorkflowEvent,
 } from "@/features/workflows/engine/events";
@@ -77,6 +79,23 @@ export const preStartFailureCodes = [
     "RUN_CANCELLED",
 ] as const;
 
+/** The failure recorded for a node whose approval was rejected. */
+export const APPROVAL_REJECTED_CODE = "APPROVAL_REJECTED";
+
+export type PauseCheckRequest = {
+    runId: string;
+    /** The node that would start next if the run is not paused. */
+    nextNodeId: string;
+};
+
+/**
+ * Whether a pause has been requested. Asked only at a node boundary, just
+ * before a node would start, and never while a node is working. If it
+ * rejects, the run stops where it is and the run function rejects with that
+ * error: the history then ends at a boundary, and the run can be resumed.
+ */
+export type PauseCheck = (request: PauseCheckRequest) => boolean | Promise<boolean>;
+
 export type RunWorkflowOptions = {
     runId: string;
     /** Untrusted: validated, including node config, before anything runs. */
@@ -96,22 +115,59 @@ export type RunWorkflowOptions = {
      */
     onEvent: (event: WorkflowEvent) => void | Promise<void>;
     now: () => Date;
+    /** Asked before each node that would run. Without it a run is never paused. */
+    shouldPause?: PauseCheck;
+    /**
+     * Lets the workflow contain approval nodes. Without it they are rejected
+     * as unsupported, as before, because only a caller that can persist the
+     * pause and resume the run later can offer them.
+     */
+    allowApprovals?: boolean;
+};
+
+export type ResumeWorkflowOptions = Omit<
+    RunWorkflowOptions,
+    "input" | "runId"
+> & {
+    runId: string;
+    /**
+     * The run's complete history from its first event, in order, exactly as
+     * stored, including any approval decision recorded while it was paused.
+     * Untrusted: validated against the definition before anything runs.
+     */
+    events: readonly unknown[];
 };
 
 export type RunResult =
     /** Nothing ran and no events were emitted. */
     | { status: "rejected"; issues: ReadinessIssue[] }
     | { status: "succeeded"; outputs: NodeOutput[] }
-    | { status: "failed"; failure: NodeFailure };
+    | { status: "failed"; failure: NodeFailure }
+    /**
+     * The run stopped at a node boundary, or at an approval, and can be
+     * resumed. Nothing failed and no node was skipped. For an approval,
+     * nodeId is the node waiting for a decision; for a manual pause, the node
+     * that would have started next.
+     */
+    | { status: "paused"; reason: PauseReason; nodeId: string };
 
-export type RunStatus = Extract<
-    ExecutionStatus,
-    "running" | "succeeded" | "failed"
->;
+export type ResumeResult =
+    | RunResult
+    /** Nothing ran and no events were emitted. */
+    | {
+          status: "not_resumable";
+          reason: "finished" | "approval_pending";
+      };
+
+export type RunStatus =
+    | Extract<ExecutionStatus, "running" | "succeeded" | "failed">
+    | "paused";
 
 export type NodeStatus =
     | "pending"
     | "running"
+    /** An approval node that is waiting for, or has just received, a decision. */
+    | "waiting"
     | "succeeded"
     | "failed"
     | "skipped";
@@ -124,12 +180,18 @@ export type NodeState = {
     usage?: AIUsage | null;
     error?: { code: string; message: string };
     skipReason?: SkipReason;
+    decision?: ApprovalDecision;
 };
 
 export type RunState = {
     runId: string;
-    /** "running" also covers a history that stops before a terminal event. */
+    /**
+     * "running" also covers a history that stops before a terminal event.
+     * "paused" is a run whose last event is a pause, whether or not an
+     * approval decision has been recorded since.
+     */
     status: RunStatus;
+    pauseReason?: PauseReason;
     input: string;
     nodes: Record<string, NodeState>;
     outputs?: NodeOutput[];

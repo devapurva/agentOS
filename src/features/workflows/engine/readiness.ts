@@ -46,6 +46,7 @@ export type ReadinessIssue = {
 /** A node paired with the validated configuration its type needs. */
 export type RunnableNode = { id: string } & (
     | { type: "input" | "output" }
+    | { type: "approval" }
     | { type: "agent"; config: AgentNodeConfig }
     | { type: "tool"; config: ToolNodeConfig }
     | { type: "condition"; config: ConditionNodeConfig }
@@ -112,11 +113,10 @@ function findOpenPaths(
     });
 }
 
-function toRunnableNode({
-    id,
-    type,
-    data: { config },
-}: WorkflowNode): RunnableNode | ReadinessIssue {
+function toRunnableNode(
+    { id, type, data: { config } }: WorkflowNode,
+    allowApprovals: boolean,
+): RunnableNode | ReadinessIssue {
     const invalid: ReadinessIssue = {
         code: "invalid_config",
         nodeId: id,
@@ -125,11 +125,13 @@ function toRunnableNode({
 
     switch (type) {
         case "approval":
-            return {
-                code: "unsupported_node",
-                nodeId: id,
-                message: "Human approval nodes can't be run yet.",
-            };
+            return allowApprovals
+                ? { id, type }
+                : {
+                      code: "unsupported_node",
+                      nodeId: id,
+                      message: "Human approval nodes can't be run yet.",
+                  };
         // The definition schema rejects configuration on these.
         case "input":
         case "output":
@@ -149,7 +151,19 @@ function toRunnableNode({
     }
 }
 
-export function checkReadiness(definition: unknown): Readiness {
+export type ReadinessOptions = {
+    /**
+     * Approval nodes suspend a run until a person decides, which only a caller
+     * that can store the pause and resume the run may offer. Off by default,
+     * so that a caller that cannot still refuses them up front.
+     */
+    allowApprovals?: boolean;
+};
+
+export function checkReadiness(
+    definition: unknown,
+    { allowApprovals = false }: ReadinessOptions = {},
+): Readiness {
     const parsed = workflowDefinitionSchema.safeParse(definition);
     if (!parsed.success) {
         return {
@@ -205,7 +219,7 @@ export function checkReadiness(definition: unknown): Readiness {
 
     const runnable = new Map<string, RunnableNode>();
     for (const node of sorted) {
-        const result = toRunnableNode(node);
+        const result = toRunnableNode(node, allowApprovals);
         if ("code" in result) issues.push(result);
         else runnable.set(node.id, result);
     }

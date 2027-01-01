@@ -75,9 +75,13 @@ export const runStatusAppearance: Record<WorkflowRunStatus, Appearance> = {
 export const eventTypeLabels = {
     "run.started": "Run started",
     "node.started": "Node started",
+    "node.waiting": "Node waiting",
+    "approval.decided": "Approval decided",
     "node.completed": "Node completed",
     "node.failed": "Node failed",
     "node.skipped": "Node skipped",
+    "run.paused": "Run paused",
+    "run.resumed": "Run resumed",
     "run.succeeded": "Run succeeded",
     "run.failed": "Run failed",
 } as const;
