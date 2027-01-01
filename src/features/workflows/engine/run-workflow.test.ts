@@ -572,18 +572,31 @@ describe("text the database cannot store", () => {
         },
     );
 
-    it.each([
-        ["code", new NodeExecutionError("BAD\u0000", "Fine.")],
-        ["message", new NodeExecutionError("FINE", "bad \ud800")],
-    ])("replaces an error whose %s is unstorable", async (_case, error) => {
+    it("replaces an error whose code is unstorable", async () => {
         const handlers = fakeHandlers();
-        handlers.agent.mockRejectedValue(error);
+        handlers.agent.mockRejectedValue(
+            new NodeExecutionError("BAD\u0000", "Fine."),
+        );
 
         const { result } = await run({ handlers });
 
         expect(result).toMatchObject({
             failure: { error: { code: "NODE_FAILED" } },
         });
+    });
+
+    it("repairs a message with a lone surrogate and keeps its code", async () => {
+        const handlers = fakeHandlers();
+        handlers.agent.mockRejectedValue(
+            new NodeExecutionError("FINE", "bad \ud800 text"),
+        );
+
+        const { result, events } = await run({ handlers });
+
+        expect(result).toMatchObject({
+            failure: { error: { code: "FINE", message: "bad \ufffd text" } },
+        });
+        expect(replayEvents(events).status).toBe("failed");
     });
 
     it("keeps emoji and other valid Unicode", async () => {

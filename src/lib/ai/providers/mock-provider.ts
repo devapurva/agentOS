@@ -1,5 +1,6 @@
 import "server-only";
 
+import { AIProviderError } from "@/lib/ai/errors";
 import type {
     AIProvider,
     AIProviderOptions,
@@ -13,6 +14,7 @@ export class MockAIProvider implements AIProvider {
         prompt: string,
         options?: AIProviderOptions,
     ): Promise<AIProviderResult> {
+        if (options?.signal?.aborted) throw new AIProviderError("cancelled");
         const normalizedPrompt = prompt.trim();
         const answer =
             `You asked: "${normalizedPrompt}". A useful next step is to clarify the desired outcome, note any constraints, and choose one concrete action.`;

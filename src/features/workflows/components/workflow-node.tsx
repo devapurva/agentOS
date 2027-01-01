@@ -2,6 +2,9 @@
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import type { FlowNode } from "@/features/workflows/builder/flow-adapter";
+import { StatusChip } from "@/features/workflows/components/run-status-chip";
+import { nodeStatusAppearance } from "@/features/workflows/run/run-appearance";
+import { useRunStore } from "@/features/workflows/run/run-store-context";
 import { workflowNodeAppearance } from "@/features/workflows/components/workflow-node-appearance";
 import {
     workflowNodeLabels,
@@ -17,12 +20,18 @@ const conditionBranches: { id: ConditionHandle; label: string }[] = [
     { id: "false", label: "False" },
 ];
 
-export function WorkflowNodeCard({ data, selected }: NodeProps<FlowNode>) {
+export function WorkflowNodeCard({ id, data, selected }: NodeProps<FlowNode>) {
     const { Icon, className } = workflowNodeAppearance[data.nodeType];
+    // Read from the run, not from the workflow: a run never edits the canvas.
+    const runStatus = useRunStore((state) => state.nodes[id]?.status);
+    const runEnded = useRunStore(
+        (state) => state.run !== null && state.run.status !== "running",
+    );
+    const run = runStatus ? nodeStatusAppearance[runStatus] : null;
 
     return (
         <div
-            className={`w-52 rounded-xl border bg-card text-card-foreground shadow-sm transition-colors ${selected ? "border-primary ring-2 ring-primary/25" : "border-border"}`}
+            className={`w-52 rounded-xl border bg-card text-card-foreground shadow-sm transition-colors ${run?.card || (selected ? "border-primary ring-2 ring-primary/25" : "border-border")} ${selected && run?.card ? "outline-2 outline-offset-2 outline-primary/60" : ""}`}
         >
             {data.nodeType !== "input" && (
                 <Handle
@@ -46,6 +55,16 @@ export function WorkflowNodeCard({ data, selected }: NodeProps<FlowNode>) {
                     </p>
                 </div>
             </div>
+            {run && (runStatus !== "pending" || runEnded) && (
+                <div className="px-3 pb-2">
+                    <StatusChip
+                        appearance={run}
+                        label={
+                            runStatus === "pending" ? "Not reached" : undefined
+                        }
+                    />
+                </div>
+            )}
             {data.nodeType === "condition" ? (
                 <div className="border-t border-border/70 py-1.5">
                     {conditionBranches.map(({ id, label }) => (

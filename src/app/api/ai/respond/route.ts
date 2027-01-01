@@ -2,11 +2,13 @@ import { NextResponse, type NextRequest } from "next/server";
 import { AIProviderError } from "@/lib/ai/errors";
 import { getAIProvider } from "@/lib/ai";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import type { AgentConfiguration } from "@/features/agents/agents-data";
 import {
-    agentModelOptions,
-    type AgentConfiguration,
-    type AgentResponseStyle,
-} from "@/features/agents/agents-data";
+    getGeminiModel,
+    getSystemInstruction,
+    isAgentConfiguration,
+    isSupportedAgentModel,
+} from "@/features/agents/agents-runtime";
 import {
     deriveTaskDescription,
     type ExecutionUpdate,
@@ -22,7 +24,6 @@ import type {
 } from "@/lib/ai/types";
 
 const MAX_PROMPT_LENGTH = 4_000;
-const MAX_SYSTEM_INSTRUCTIONS_LENGTH = 8_000;
 const MAX_REQUEST_SIZE = 65_536;
 const MAX_CONTEXT_MESSAGES = 12;
 
@@ -169,76 +170,6 @@ function isRequestBody(value: unknown): value is RequestBody {
     );
 }
 
-function isAgentConfiguration(
-    value: unknown,
-): value is AgentConfiguration {
-    if (!isRecord(value)) return false;
-    const categories = [
-        "Research",
-        "Writing",
-        "Support",
-        "Development",
-        "Analysis",
-    ];
-    const responseStyles: AgentResponseStyle[] = [
-        "Concise",
-        "Balanced",
-        "Detailed",
-    ];
-
-    return (
-        categories.includes(String(value.category)) &&
-        typeof value.systemInstructions === "string" &&
-        value.systemInstructions.trim().length > 0 &&
-        value.systemInstructions.length <= MAX_SYSTEM_INSTRUCTIONS_LENGTH &&
-        typeof value.temperature === "number" &&
-        Number.isFinite(value.temperature) &&
-        value.temperature >= 0 &&
-        value.temperature <= 1 &&
-        typeof value.maxOutputTokens === "number" &&
-        Number.isInteger(value.maxOutputTokens) &&
-        value.maxOutputTokens >= 1 &&
-        value.maxOutputTokens <= 32_768 &&
-        typeof value.responseStyle === "string" &&
-        responseStyles.some(
-            (responseStyle) => responseStyle === value.responseStyle,
-        ) &&
-        typeof value.structuredResponses === "boolean" &&
-        typeof value.webResearch === "boolean" &&
-        typeof value.conversationContext === "boolean"
-    );
-}
-
-function isSupportedAgentModel(provider: string, model: string) {
-    return Object.entries(agentModelOptions).some(
-        ([supportedProvider, models]) =>
-            provider === supportedProvider &&
-            models.some((supportedModel) => model === supportedModel),
-    );
-}
-
-function getGeminiModel(provider: string, model: string) {
-    if (provider !== "Google") return null;
-    switch (model) {
-        case "Gemini 2.5 Pro":
-            return "gemini-2.5-pro";
-        case "Gemini 2.0 Flash":
-            return "gemini-2.0-flash";
-        default:
-            return null;
-    }
-}
-
-function getSystemInstruction(configuration: AgentConfiguration) {
-    const responseStyleInstruction = {
-        Concise: "Keep the response concise.",
-        Balanced: "Balance clarity with useful detail.",
-        Detailed: "Provide a detailed response with clear reasoning.",
-    }[configuration.responseStyle];
-
-    return `${configuration.systemInstructions.trim()}\n\n${responseStyleInstruction}`;
-}
-
 function describeProviderError(error: unknown): ErrorDescriptor {
     if (!(error instanceof AIProviderError)) {
         return {
@@ -255,6 +186,9 @@ function describeProviderError(error: unknown): ErrorDescriptor {
                 code: "AI_PROVIDER_CONFIGURATION",
                 message: "The AI provider is not configured correctly.",
             };
+        // The route passes no signal, so this cannot happen; unavailable is
+        // the safe answer if it ever does.
+        case "cancelled":
         case "empty_response":
         case "unavailable":
             return {

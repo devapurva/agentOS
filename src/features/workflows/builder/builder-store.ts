@@ -59,6 +59,11 @@ export type BuilderState = {
     /** Adds the edge, or returns why it is not allowed. */
     connect: (connection: ProposedConnection) => ConnectionProblem | null;
     deleteSelection: () => void;
+    /**
+     * Selects one node, or none. Like any selection it is not an edit: the
+     * workflow is not marked unsaved.
+     */
+    selectNode: (nodeId: string | null) => void;
     /** Replaces a node's configuration; an empty one removes it. */
     setNodeConfig: (nodeId: string, config: NodeConfigDraft) => void;
 
@@ -218,6 +223,18 @@ export function createBuilderStore(workflow: LoadedWorkflow) {
                     edges: remainingEdges,
                 });
             },
+
+            selectNode: (nodeId) =>
+                set((state) => ({
+                    nodes: state.nodes.map((node) =>
+                        Boolean(node.selected) === (node.id === nodeId)
+                            ? node
+                            : { ...node, selected: node.id === nodeId },
+                    ),
+                    edges: state.edges.map((edge) =>
+                        edge.selected ? { ...edge, selected: false } : edge,
+                    ),
+                })),
 
             setNodeConfig: (nodeId, config) => {
                 const { nodes } = get();

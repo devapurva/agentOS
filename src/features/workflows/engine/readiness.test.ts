@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
     checkReadiness,
+    checkRunInput,
     type ReadinessIssueCode,
 } from "@/features/workflows/engine/readiness";
 import {
@@ -232,5 +233,37 @@ describe("checkReadiness", () => {
         expect(
             checkReadiness(withConfig("condition", contains("😀"))).ready,
         ).toBe(true);
+    });
+});
+
+describe("checkRunInput", () => {
+    it.each([
+        ["", null],
+        ["text", null],
+        ["😀".repeat(8_000), null],
+        ["a".repeat(16_000), null],
+        ["a".repeat(16_001), "input_too_long"],
+        ["😀".repeat(8_001), "input_too_long"],
+        [1, "invalid_input"],
+        [null, "invalid_input"],
+        [undefined, "invalid_input"],
+        [["a"], "invalid_input"],
+        ["a\0b", "invalid_input"],
+        ["\ud800", "invalid_input"],
+    ])("judges %j", (value, code) => {
+        expect(checkRunInput(value)?.code ?? null).toBe(code);
+    });
+
+    it("agrees with the engine, which rejects the same inputs", async () => {
+        for (const value of ["a".repeat(16_001), 1, "a\0b", "ok"]) {
+            const { result, events } = await run({ input: value });
+            const issue = checkRunInput(value);
+            if (issue) {
+                expect(result).toEqual({ status: "rejected", issues: [issue] });
+                expect(events).toEqual([]);
+            } else {
+                expect(result.status).toBe("succeeded");
+            }
+        }
     });
 });
