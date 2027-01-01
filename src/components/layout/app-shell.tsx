@@ -21,6 +21,7 @@ import {
 } from "@/components/layout/app-shell-context";
 import { useAgents } from "@/features/agents/agents-context";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import type { NotificationState } from "@/features/activity/notifications-data";
 import type { AccountIdentity } from "@/types/auth";
 import type { User } from "@supabase/supabase-js";
 
@@ -30,6 +31,7 @@ let themeStorageUnavailable = false;
 
 type AppShellProps = {
     identity: AccountIdentity;
+    notifications: NotificationState;
     children: ReactNode;
 };
 
@@ -157,7 +159,11 @@ function RoutePageSync({
     return null;
 }
 
-export function AppShell({ identity, children }: AppShellProps) {
+export function AppShell({
+    identity,
+    notifications,
+    children,
+}: AppShellProps) {
     const [selectedPage, setSelectedPage] = useState("Overview");
     const [identityState, setIdentityState] = useState<IdentityState>(() => ({
         serverIdentity: identity,
@@ -523,6 +529,7 @@ export function AppShell({ identity, children }: AppShellProps) {
                         <AppHeader
                             activePage={activePage}
                             identity={currentIdentity}
+                            notifications={notifications}
                             mobileNavigationOpen={mobileNavigationOpen}
                             onOpenMobileNavigation={() =>
                                 setMobileNavigationOpen(true)
