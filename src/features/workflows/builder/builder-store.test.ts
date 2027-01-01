@@ -259,3 +259,78 @@ it("keeps separate stores isolated", () => {
     expect(getDefinition(second)).toEqual(definition);
     expect(second.getState().isDirty).toBe(false);
 });
+
+describe("node configuration", () => {
+    const agentId = "c1111111-1111-4111-8111-111111111111";
+    const configOf = (store: Store) =>
+        getDefinition(store).nodes[0].data.config;
+
+    it("sets a config and marks the workflow unsaved", () => {
+        const store = createStore();
+        store.getState().setNodeConfig("a", { agentId });
+
+        expect(configOf(store)).toEqual({ agentId });
+        expect(store.getState()).toMatchObject({
+            isDirty: true,
+            editCount: 1,
+        });
+    });
+
+    it("ignores an identical config and unknown nodes", () => {
+        const store = createStore();
+        store.getState().setNodeConfig("a", { agentId });
+        const { nodes } = store.getState();
+
+        store.getState().setNodeConfig("a", { agentId });
+        store.getState().setNodeConfig("gone", { agentId });
+        store.getState().setNodeConfig("b", {});
+        store.getState().setNodeConfig("b", { agentId: undefined });
+
+        expect(store.getState().editCount).toBe(1);
+        expect(store.getState().nodes).toBe(nodes);
+    });
+
+    it("removes the config when nothing is set", () => {
+        const store = createStore();
+        store.getState().setNodeConfig("a", { agentId });
+        store.getState().setNodeConfig("a", { agentId: undefined });
+
+        expect(store.getState().nodes[0].data).not.toHaveProperty("config");
+        expect(getDefinition(store)).toEqual(definition);
+        expect(store.getState().editCount).toBe(2);
+    });
+
+    it("saves the config and reloads it unchanged", () => {
+        const store = createStore();
+        store.getState().setNodeConfig("a", { agentId });
+        const snapshot = startSave(store);
+        store
+            .getState()
+            .finishSave(snapshot, { status: "saved", revision: 4 });
+
+        const reloaded = createBuilderStore({
+            definition: JSON.parse(JSON.stringify(snapshot.definition)),
+            revision: 4,
+        });
+        expect(configOf(reloaded)).toEqual({ agentId });
+        expect(store.getState().isDirty).toBe(false);
+    });
+
+    it("keeps a config changed while a save is in progress", () => {
+        const store = createStore();
+        store.getState().setNodeConfig("a", { agentId });
+        const snapshot = startSave(store);
+        store.getState().setNodeConfig("a", {});
+        store
+            .getState()
+            .finishSave(snapshot, { status: "saved", revision: 4 });
+
+        expect(snapshot.definition.nodes[0].data.config).toEqual({ agentId });
+        expect(configOf(store)).toBeUndefined();
+        expect(store.getState()).toMatchObject({
+            isDirty: true,
+            revision: 4,
+            saveStatus: "idle",
+        });
+    });
+});

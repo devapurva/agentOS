@@ -66,7 +66,10 @@ function logQueryFailure(operation: string, error: unknown) {
     console.error(`Workflow ${operation} failed (code: ${code}).`);
 }
 
-async function getAuthenticatedUserId(supabase: WorkflowsSupabaseClient) {
+/** The server-validated session user. Throws WorkflowRepositoryError. */
+export async function getAuthenticatedUserId(
+    supabase: WorkflowsSupabaseClient,
+) {
     let result;
     try {
         result = await supabase.auth.getUser();

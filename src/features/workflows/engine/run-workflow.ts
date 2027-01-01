@@ -12,13 +12,15 @@ import {
 import {
     ENGINE_MAX_TEXT_LENGTH,
     NodeExecutionError,
-    type ConditionNodeConfig,
     type HandlerResult,
     type NodeHandlers,
     type RunResult,
     type RunWorkflowOptions,
 } from "@/features/workflows/engine/types";
-import type { ConditionHandle } from "@/features/workflows/workflows-data";
+import type {
+    ConditionHandle,
+    ConditionNodeConfig,
+} from "@/features/workflows/workflows-data";
 import {
     UNSUPPORTED_TEXT_MESSAGE,
     isStorableText,
@@ -148,7 +150,6 @@ function describeError(error: unknown) {
 export async function runWorkflow({
     runId,
     definition,
-    config,
     input,
     handlers,
     onEvent,
@@ -160,7 +161,7 @@ export async function runWorkflow({
         throw new TypeError("A run needs a valid ID.");
     }
 
-    const readiness = checkReadiness(definition, config);
+    const readiness = checkReadiness(definition);
     if (!readiness.ready) {
         return { status: "rejected", issues: readiness.issues };
     }

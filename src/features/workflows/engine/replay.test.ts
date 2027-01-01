@@ -78,7 +78,6 @@ describe("replayEvents", () => {
                 [node("__proto__", "input"), node("constructor", "output")],
                 [edge("__proto__", "constructor")],
             ),
-            config: {},
         });
 
         const state = replayEvents(events);

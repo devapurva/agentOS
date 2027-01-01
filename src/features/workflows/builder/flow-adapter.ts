@@ -1,7 +1,9 @@
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
 import {
     WORKFLOW_SCHEMA_VERSION,
+    compactNodeConfig,
     isConditionHandle,
+    type NodeConfigDraft,
     type WorkflowDefinition,
     type WorkflowEdge,
     type WorkflowNode,
@@ -16,17 +18,31 @@ import {
 export const FLOW_NODE_TYPE = "workflow";
 
 export type FlowNode = Node<
-    { nodeType: WorkflowNodeType; label: string },
+    {
+        nodeType: WorkflowNodeType;
+        label: string;
+        config?: NodeConfigDraft;
+    },
     typeof FLOW_NODE_TYPE
 >;
 export type FlowEdge = Edge;
+
+/** Spread into node data, so an unset config leaves no key behind. */
+export function configData(config: NodeConfigDraft | undefined) {
+    const compact = compactNodeConfig(config);
+    return compact ? { config: compact } : {};
+}
 
 export function toFlowNode(node: WorkflowNode): FlowNode {
     return {
         id: node.id,
         type: FLOW_NODE_TYPE,
         position: { x: node.position.x, y: node.position.y },
-        data: { nodeType: node.type, label: node.data.label },
+        data: {
+            nodeType: node.type,
+            label: node.data.label,
+            ...configData(node.data.config),
+        },
     };
 }
 
@@ -72,7 +88,10 @@ export function toWorkflowDefinition(
             id: node.id,
             type: node.data.nodeType,
             position: { x: node.position.x, y: node.position.y },
-            data: { label: node.data.label },
+            data: {
+                label: node.data.label,
+                ...configData(node.data.config),
+            },
         })),
         edges: edges.map(toWorkflowEdge),
     };

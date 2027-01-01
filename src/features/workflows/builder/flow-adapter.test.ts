@@ -69,6 +69,59 @@ describe("flow adapter", () => {
         expect(workflowDefinitionSchema.safeParse(result).success).toBe(true);
     });
 
+    const configuredDefinition: WorkflowDefinition = {
+        schemaVersion: 1,
+        nodes: [
+            {
+                id: "a",
+                type: "condition",
+                position: { x: 0, y: 0 },
+                data: {
+                    label: "A",
+                    config: { operator: "equals", value: "  spaced\n " },
+                },
+            },
+            {
+                id: "b",
+                type: "tool",
+                position: { x: 1, y: 0 },
+                data: { label: "B", config: { toolId: "sort_lines" } },
+            },
+        ],
+        edges: [],
+    };
+
+    it("round-trips configuration exactly, without sharing objects", () => {
+        const { nodes, edges } = toFlowGraph(configuredDefinition);
+        const result = toWorkflowDefinition(nodes, edges);
+
+        expect(result).toEqual(configuredDefinition);
+        expect(workflowDefinitionSchema.parse(result)).toEqual(
+            configuredDefinition,
+        );
+        expect(nodes[0].data.config).not.toBe(
+            configuredDefinition.nodes[0].data.config,
+        );
+        expect(result.nodes[0].data.config).not.toBe(nodes[0].data.config);
+    });
+
+    it("adds no configuration and drops an empty one", () => {
+        const plain = toFlowGraph(definition);
+        expect(plain.nodes.some((node) => "config" in node.data)).toBe(false);
+
+        const { nodes, edges } = toFlowGraph({
+            ...configuredDefinition,
+            nodes: configuredDefinition.nodes.map((node) => ({
+                ...node,
+                data: { ...node.data, config: {} },
+            })),
+        });
+        const saved = toWorkflowDefinition(nodes, edges);
+        for (const { data } of [...nodes, ...saved.nodes]) {
+            expect(data).not.toHaveProperty("config");
+        }
+    });
+
     it("does not share position objects with the source", () => {
         const { nodes } = toFlowGraph(definition);
         expect(nodes[0].position).not.toBe(definition.nodes[0].position);

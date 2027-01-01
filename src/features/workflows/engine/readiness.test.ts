@@ -6,13 +6,12 @@ import {
 import {
     agent,
     branching,
-    branchingConfig,
+    configured,
     contains,
     definition,
     edge,
     fakeHandlers,
     linear,
-    linearConfig,
     node,
     run,
 } from "@/features/workflows/engine/test-helpers";
@@ -46,18 +45,18 @@ const oneBranch = (...handles: ("true" | "false")[]) =>
 
 const agents = (count: number) => {
     const ids = Array.from({ length: count }, (_, i) => `a${i}`);
-    return {
-        definition: definition(
+    return configured(
+        definition(
             [input, output, ...ids.map((id) => node(id, "agent"))],
             ids.flatMap((id) => [edge("i", id), edge(id, "o")]),
         ),
-        config: Object.fromEntries(ids.map((id) => [id, agent])),
-    };
+        Object.fromEntries(ids.map((id) => [id, agent])),
+    );
 };
 
 describe("checkReadiness", () => {
     it("accepts runnable workflows and returns the execution order", () => {
-        const readiness = checkReadiness(branching, branchingConfig);
+        const readiness = checkReadiness(branching);
 
         expect(readiness.ready && readiness.nodes.map(({ id }) => id)).toEqual([
             "a-in",
@@ -68,14 +67,17 @@ describe("checkReadiness", () => {
             "f-join",
             "g-out",
         ]);
-        expect(checkReadiness(linear, linearConfig).ready).toBe(true);
-        expect(checkReadiness(agents(5).definition, agents(5).config).ready).toBe(
-            true,
-        );
+        expect(checkReadiness(linear).ready).toBe(true);
+        expect(checkReadiness(agents(5)).ready).toBe(true);
     });
 
-    it.each<[string, ReadinessIssueCode, unknown, unknown]>([
-        ["a malformed definition", "invalid_definition", { nodes: [] }, {}],
+    const withConfig = (
+        type: "agent" | "tool" | "condition",
+        config: unknown,
+    ) => configured(through(type), { m: config });
+
+    it.each<[string, ReadinessIssueCode, unknown]>([
+        ["a malformed definition", "invalid_definition", { nodes: [] }],
         [
             "a cycle",
             "invalid_definition",
@@ -83,15 +85,13 @@ describe("checkReadiness", () => {
                 [input, node("a", "tool"), node("b", "tool"), output],
                 [edge("i", "a"), edge("a", "b"), edge("b", "a"), edge("b", "o")],
             ),
-            {},
         ],
         [
             "a missing endpoint",
             "invalid_definition",
             definition([input, output], [edge("i", "gone")]),
-            {},
         ],
-        ["no input", "input_node_count", definition([output], []), {}],
+        ["no input", "input_node_count", definition([output], [])],
         [
             "two inputs",
             "input_node_count",
@@ -99,120 +99,118 @@ describe("checkReadiness", () => {
                 [input, node("i2", "input"), output],
                 [edge("i", "o"), edge("i2", "o")],
             ),
-            {},
         ],
-        ["no output", "missing_output", definition([input], []), {}],
+        ["no output", "missing_output", definition([input], [])],
         [
             "an unreachable node",
             "unreachable_node",
             definition([input, output, node("x", "output")], [edge("i", "o")]),
-            {},
         ],
-        ["an approval node", "unsupported_node", through("approval"), {}],
+        ["an approval node", "unsupported_node", through("approval")],
         [
             "a missing true branch",
             "missing_branch",
-            oneBranch("false"),
-            { m: contains("a") },
+            configured(oneBranch("false"), { m: contains("a") }),
         ],
         [
             "a missing false branch",
             "missing_branch",
-            oneBranch("true"),
-            { m: contains("a") },
+            configured(oneBranch("true"), { m: contains("a") }),
         ],
         [
             "a condition with no branches",
             "missing_branch",
-            oneBranch(),
-            { m: contains("a") },
+            configured(oneBranch(), { m: contains("a") }),
         ],
         [
             "a dead end",
             "dead_end",
-            definition(
-                [input, node("t", "tool"), output],
-                [edge("i", "o"), edge("i", "t")],
+            configured(
+                definition(
+                    [input, node("t", "tool"), output],
+                    [edge("i", "o"), edge("i", "t")],
+                ),
+                { t: { toolId: "uppercase" } },
             ),
-            { t: { toolId: "uppercase" } },
+        ],
+        ["six agent nodes", "too_many_agents", agents(6)],
+
+        // Incomplete configuration: fine in a draft, not runnable.
+        ["an agent without configuration", "invalid_config", through("agent")],
+        ["an agent without an agent ID", "invalid_config", withConfig("agent", {})],
+        ["a tool without configuration", "invalid_config", through("tool")],
+        ["a tool without a tool ID", "invalid_config", withConfig("tool", {})],
+        ["a condition without a rule", "invalid_config", through("condition")],
+        [
+            "a condition without an operator",
+            "invalid_config",
+            withConfig("condition", { value: "a" }),
         ],
         [
-            "a condition value the database cannot store",
+            "a condition without a value",
             "invalid_config",
-            through("condition"),
-            { m: contains("a\u0000") },
-        ],
-        [
-            "a condition value with an unpaired surrogate",
-            "invalid_config",
-            through("condition"),
-            { m: contains("\ud800") },
-        ],
-        ["six agent nodes", "too_many_agents", agents(6).definition, agents(6).config],
-        ["an agent without configuration", "invalid_config", through("agent"), {}],
-        [
-            "an agent ID that is not a UUID",
-            "invalid_config",
-            through("agent"),
-            { m: { agentId: "me" } },
-        ],
-        ["a tool without configuration", "invalid_config", through("tool"), {}],
-        [
-            "an unknown tool",
-            "invalid_config",
-            through("tool"),
-            { m: { toolId: "constructor" } },
-        ],
-        ["a condition without a rule", "invalid_config", through("condition"), {}],
-        [
-            "an unsupported operator",
-            "invalid_config",
-            through("condition"),
-            { m: { operator: "matches", value: "a" } },
+            withConfig("condition", { operator: "equals" }),
         ],
         [
             "an empty condition value",
             "invalid_config",
-            through("condition"),
-            { m: contains("") },
+            withConfig("condition", contains("")),
+        ],
+
+        // Malformed configuration: not even a draft.
+        [
+            "a condition value the database cannot store",
+            "invalid_definition",
+            withConfig("condition", contains("a\u0000")),
+        ],
+        [
+            "a condition value with an unpaired surrogate",
+            "invalid_definition",
+            withConfig("condition", contains("\ud800")),
+        ],
+        [
+            "an agent ID that is not a UUID",
+            "invalid_definition",
+            withConfig("agent", { agentId: "me" }),
+        ],
+        [
+            "an unknown tool",
+            "invalid_definition",
+            withConfig("tool", { toolId: "constructor" }),
+        ],
+        [
+            "an unsupported operator",
+            "invalid_definition",
+            withConfig("condition", { operator: "matches", value: "a" }),
         ],
         [
             "an oversized condition value",
-            "invalid_config",
-            through("condition"),
-            { m: contains("a".repeat(1001)) },
+            "invalid_definition",
+            withConfig("condition", contains("a".repeat(1001))),
         ],
         [
             "unknown configuration keys",
-            "invalid_config",
-            through("agent"),
-            { m: { ...agent, prompt: "x" } },
+            "invalid_definition",
+            withConfig("agent", { ...agent, prompt: "x" }),
         ],
-        ["a configuration that is not an object", "invalid_config", simple, []],
+        [
+            "a configuration that is not an object",
+            "invalid_definition",
+            withConfig("tool", []),
+        ],
         [
             "configuration on an input node",
-            "unexpected_config",
-            simple,
-            { i: agent },
+            "invalid_definition",
+            configured(simple, { i: agent }),
         ],
-        [
-            "configuration for a missing node",
-            "unexpected_config",
-            simple,
-            { gone: agent },
-        ],
-    ])("rejects %s", async (_case, code, shape, config) => {
-        const readiness = checkReadiness(shape, config);
+    ])("rejects %s", async (_case, code, shape) => {
+        const readiness = checkReadiness(shape);
         expect(
             !readiness.ready && readiness.issues.map((issue) => issue.code),
         ).toContain(code);
 
         const handlers = fakeHandlers();
-        const { result, events } = await run({
-            definition: shape,
-            config,
-            handlers,
-        });
+        const { result, events } = await run({ definition: shape, handlers });
         expect(result.status).toBe("rejected");
         expect(events).toEqual([]);
         expect(handlers.agent).not.toHaveBeenCalled();
@@ -223,24 +221,16 @@ describe("checkReadiness", () => {
             oneBranch(),
             definition([node("t", "tool")], []),
             definition([], []),
+            withConfig("condition", { operator: "equals" }),
         ]) {
             expect(workflowDefinitionSchema.safeParse(draft).success).toBe(true);
-            expect(checkReadiness(draft, {}).ready).toBe(false);
+            expect(checkReadiness(draft).ready).toBe(false);
         }
     });
 
     it("accepts emoji in a condition value", () => {
         expect(
-            checkReadiness(through("condition"), { m: contains("😀") }).ready,
+            checkReadiness(withConfig("condition", contains("😀"))).ready,
         ).toBe(true);
-    });
-
-    it("does not read configuration from the object prototype", () => {
-        const shape = definition(
-            [input, node("constructor", "output")],
-            [edge("i", "constructor")],
-        );
-
-        expect(checkReadiness(shape, {}).ready).toBe(true);
     });
 });

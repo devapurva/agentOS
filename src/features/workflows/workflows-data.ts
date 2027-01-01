@@ -31,9 +31,40 @@ export const WORKFLOW_MAX_NODES = 200;
 export const WORKFLOW_MAX_EDGES = 500;
 export const WORKFLOW_MAX_COORDINATE = 1_000_000;
 
+export const conditionOperators = ["contains", "equals", "not_equals"] as const;
+
+export type ConditionOperator = (typeof conditionOperators)[number];
+
+/** The simulated tools a tool node can use. */
+export const simulatedToolIds = [
+    "uppercase",
+    "word_count",
+    "sort_lines",
+] as const;
+
+export type SimulatedToolId = (typeof simulatedToolIds)[number];
+
+export const WORKFLOW_CONDITION_VALUE_MAX_LENGTH = 1_000;
+
+/* What a node needs to run. Input and output nodes need nothing. */
+export type AgentNodeConfig = { agentId: string };
+export type ToolNodeConfig = { toolId: SimulatedToolId };
+export type ConditionNodeConfig = {
+    operator: ConditionOperator;
+    value: string;
+};
+
+/**
+ * Configuration as stored: a draft may set only some fields. The definition
+ * schema decides which of them a node of each type may have.
+ */
+export type NodeConfigDraft = Partial<
+    AgentNodeConfig & ToolNodeConfig & ConditionNodeConfig
+>;
+
 export type WorkflowPosition = { x: number; y: number };
 
-export type WorkflowNodeData = { label: string };
+export type WorkflowNodeData = { label: string; config?: NodeConfigDraft };
 
 export type WorkflowNode = {
     id: string;
@@ -104,6 +135,16 @@ export function isConditionHandle(value: unknown): value is ConditionHandle {
 
 export function createEmptyDefinition(): WorkflowDefinition {
     return { schemaVersion: WORKFLOW_SCHEMA_VERSION, nodes: [], edges: [] };
+}
+
+/** A copy without unset fields, or undefined when nothing is set. */
+export function compactNodeConfig(
+    config: NodeConfigDraft | undefined,
+): NodeConfigDraft | undefined {
+    const entries = Object.entries(config ?? {}).filter(
+        ([, value]) => value !== undefined,
+    );
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 /** "Tool", then "Tool 2", "Tool 3" and so on, so nodes can be told apart. */
