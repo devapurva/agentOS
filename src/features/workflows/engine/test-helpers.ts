@@ -1,0 +1,132 @@
+/** Builders shared by the engine tests. */
+import { vi } from "vitest";
+import type { WorkflowEvent } from "@/features/workflows/engine/events";
+import { runWorkflow } from "@/features/workflows/engine/run-workflow";
+import { runSimulatedTool } from "@/features/workflows/engine/tools";
+import type {
+    NodeConfigs,
+    NodeHandlers,
+    RunWorkflowOptions,
+} from "@/features/workflows/engine/types";
+import type {
+    ConditionHandle,
+    WorkflowDefinition,
+    WorkflowEdge,
+    WorkflowNodeType,
+} from "@/features/workflows/workflows-data";
+
+export const AGENT_ID = "c1111111-1111-4111-8111-111111111111";
+
+export const node = (id: string, type: WorkflowNodeType) => ({
+    id,
+    type,
+    position: { x: 0, y: 0 },
+    data: { label: `Node ${id}` },
+});
+
+export const edge = (
+    source: string,
+    target: string,
+    sourceHandle?: ConditionHandle,
+): WorkflowEdge => ({
+    id: `${source}-${sourceHandle ?? ""}-${target}`,
+    source,
+    target,
+    ...(sourceHandle ? { sourceHandle } : {}),
+});
+
+export const definition = (
+    nodes: ReturnType<typeof node>[],
+    edges: WorkflowEdge[],
+): WorkflowDefinition => ({ schemaVersion: 1, nodes, edges });
+
+export const agent = { agentId: AGENT_ID };
+export const contains = (value: string) => ({
+    operator: "contains" as const,
+    value,
+});
+
+/** input -> agent -> tool -> output */
+export const linear = definition(
+    [
+        node("in", "input"),
+        node("ai", "agent"),
+        node("up", "tool"),
+        node("out", "output"),
+    ],
+    [edge("in", "ai"), edge("ai", "up"), edge("up", "out")],
+);
+export const linearConfig: NodeConfigs = {
+    ai: agent,
+    up: { toolId: "uppercase" },
+};
+
+/**
+ * input -> condition; true -> yes -> yes2; false -> no; yes2 and no -> join
+ * -> output
+ */
+export const branching = definition(
+    [
+        node("a-in", "input"),
+        node("b-if", "condition"),
+        node("c-yes", "agent"),
+        node("d-yes2", "agent"),
+        node("e-no", "agent"),
+        node("f-join", "tool"),
+        node("g-out", "output"),
+    ],
+    [
+        edge("a-in", "b-if"),
+        edge("b-if", "c-yes", "true"),
+        edge("c-yes", "d-yes2"),
+        edge("b-if", "e-no", "false"),
+        edge("d-yes2", "f-join"),
+        edge("e-no", "f-join"),
+        edge("f-join", "g-out"),
+    ],
+);
+export const branchingConfig: NodeConfigs = {
+    "b-if": contains("urgent"),
+    "c-yes": agent,
+    "d-yes2": agent,
+    "e-no": agent,
+    "f-join": { toolId: "uppercase" },
+};
+
+export function fakeHandlers() {
+    return {
+        agent: vi.fn<NodeHandlers["agent"]>(async ({ nodeId, input }) => ({
+            output: `${nodeId}(${input})`,
+        })),
+        tool: vi.fn<NodeHandlers["tool"]>(runSimulatedTool),
+    };
+}
+
+/** A clock that advances by one second per call. */
+export function clock() {
+    let tick = 0;
+    return () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++));
+}
+
+export async function run(options: Partial<RunWorkflowOptions> = {}) {
+    const events: WorkflowEvent[] = [];
+    const result = await runWorkflow({
+        runId: "run-1",
+        definition: linear,
+        config: linearConfig,
+        input: "hi",
+        handlers: fakeHandlers(),
+        onEvent: (event) => {
+            events.push(event);
+        },
+        now: clock(),
+        ...options,
+    });
+    return { result, events };
+}
+
+/** "node.started:ai" and so on, for compact order assertions. */
+export const trace = (events: readonly WorkflowEvent[]) =>
+    events.map((event) =>
+        "nodeId" in event ? `${event.type}:${event.nodeId}` : event.type,
+    );

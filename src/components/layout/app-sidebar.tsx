@@ -8,6 +8,7 @@ import {
     CircleHelp,
     Command,
     LayoutDashboard,
+    Network,
     Settings2,
     Sparkles,
     Workflow,
@@ -25,6 +26,7 @@ type NavItem = {
 const primaryNav: NavItem[] = [
     { label: "Overview", icon: LayoutDashboard },
     { label: "Agents", icon: Bot },
+    { label: "Workflows", icon: Network },
     { label: "Executions", icon: Workflow },
     { label: "Analytics", icon: Activity },
 ];
