@@ -2996,32 +2996,81 @@ describe("fencing by the lease token", () => {
         expect(rows).toEqual([]);
     });
 
-    it("lets a token take effect even after its expiry, until it is replaced", async () => {
+    it("refuses an append with the current token once its lease has expired", async () => {
         const runId = await startRun();
         const token = await owner.lease(runId);
         await owner.append(runId, started(runId), token);
         await expireLease(runId);
-        // Expiry only makes the run claimable; the token still decides.
+        const before = await readRun(runId);
+
+        expect(await outcome(owner.append(runId, nodeStarted(runId, 2), token))).toBe(
+            LEASE_LOST,
+        );
+        // Nothing was written, and the refused append did not renew the lease.
+        expect((await readEvents(runId)).map((e) => e.seq)).toEqual([1]);
+        expect(await readRun(runId)).toMatchObject({
+            lease_token: token,
+            last_seq: before.last_seq,
+            lease_expires_at: before.lease_expires_at,
+        });
+    });
+
+    it("accepts an append with the current token while its lease is live", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await owner.append(runId, started(runId), token);
         expect(await owner.append(runId, nodeStarted(runId, 2), token)).toBe(
             "running",
         );
+        expect(
+            new Date((await readRun(runId)).lease_expires_at as Date).getTime(),
+        ).toBeGreaterThan(Date.now());
     });
 
-    it("renews a lease, and only for its holder", async () => {
+    it("refuses an old token after its expired lease was claimed", async () => {
+        const runId = await startRun();
+        const stale = await owner.lease(runId);
+        await owner.append(runId, started(runId), stale);
+        await expireLease(runId);
+        const fresh = await owner.claim(runId);
+        expect(fresh.token).not.toBe(stale);
+
+        expect(await outcome(owner.append(runId, nodeStarted(runId, 2), stale))).toBe(
+            LEASE_LOST,
+        );
+        expect(await outcome(owner.renew(runId, stale))).toBe(LEASE_LOST);
+        expect((await readRun(runId)).lease_token).toBe(fresh.token);
+    });
+
+    it("renews a live lease, and only for its holder", async () => {
         const runId = await startRun();
         const token = await owner.lease(runId);
-        await expireLease(runId);
+        await owner.append(runId, started(runId), token);
         const before = new Date((await readRun(runId)).lease_expires_at as Date);
 
         const renewed = new Date(await owner.renew(runId, token));
         expect(renewed.getTime()).toBeGreaterThan(Date.now());
-        expect(renewed.getTime()).toBeGreaterThan(before.getTime());
+        expect(renewed.getTime()).toBeGreaterThanOrEqual(before.getTime());
         expect(await outcome(owner.claim(runId))).toBe(LIVE_LEASE);
 
         expect(
             await outcome(owner.renew(runId, "00000000-0000-4000-8000-0000000000aa")),
         ).toBe(LEASE_LOST);
         expect(await outcome(other.renew(runId, token))).toBe(NOT_FOUND);
+    });
+
+    it("refuses to renew the current token once its lease has expired", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await expireLease(runId);
+        const before = await readRun(runId);
+
+        expect(await outcome(owner.renew(runId, token))).toBe(LEASE_LOST);
+        expect((await readRun(runId)).lease_expires_at).toEqual(
+            before.lease_expires_at,
+        );
+        // The run is still claimable by a replacement executor.
+        expect((await owner.claim(runId)).token).not.toBe(token);
     });
 
     it("does not renew the lease of a run that has ended", async () => {
@@ -3034,11 +3083,17 @@ describe("fencing by the lease token", () => {
 
     it("renews the lease with every event", async () => {
         const runId = await startRun();
-        await expireLease(runId);
-        await owner.append(runId, started(runId));
+        const token = await owner.lease(runId);
+        await db.query(
+            `update public.workflow_runs
+             set lease_expires_at = clock_timestamp() + interval '1 second'
+             where id = $1`,
+            [runId],
+        );
+        await owner.append(runId, started(runId), token);
         expect(
             new Date((await readRun(runId)).lease_expires_at as Date).getTime(),
-        ).toBeGreaterThan(Date.now());
+        ).toBeGreaterThan(Date.now() + 60_000);
     });
 });
 

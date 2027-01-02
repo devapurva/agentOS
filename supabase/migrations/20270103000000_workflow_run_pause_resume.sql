@@ -27,9 +27,10 @@
 --   continue a paused one or recover an interrupted one. Competing claims are
 --   serialised by the row lock, and a successful claim replaces
 --   lease_token. Every append and renewal must present the current token, so
---   an executor that lost its lease cannot write. Expiry only makes a run
---   claimable; the token is what fences. An executor that is late but has not
---   been replaced may still append, and renews the lease by doing so.
+--   an executor that lost its lease cannot write. The token must also be
+--   unexpired: once lease_expires_at has passed, the token authorises nothing
+--   (55L01), even if no other executor has claimed the run yet. Only a claim
+--   can take a run whose lease has expired.
 --   The first event after a claim that resumes a run must be run.resumed with
 --   the reason the claim returned (resume_reason).
 --
@@ -46,7 +47,7 @@
 --   53400  the user already has the most active runs allowed
 --   54429  the user has created too many runs recently
 --   55006  another executor holds a live lease on the run
---   55L01  the lease token is not the run's current one
+--   55L01  the lease token is not the run's current one, or its lease expired
 --   55L02  no approval is waiting for a decision at that node
 --   55L03  the approval already has a different decision
 --   54430  the run used up its pauses or recoveries
@@ -956,9 +957,11 @@ begin
     if run.status not in ('running', 'paused') then
         raise exception 'The run has already ended.' using errcode = '55000';
     end if;
-    -- A paused run has no lease, so nothing can be written to it here.
+    -- A paused run has no lease, so nothing can be written to it here. An
+    -- expired lease authorises nothing, even if it has not been replaced.
     if run.lease_token is null
         or p_lease_token is distinct from run.lease_token
+        or run.lease_expires_at <= pg_catalog.clock_timestamp()
     then
         raise exception 'The run is no longer held by this executor.'
             using errcode = '55L01';
@@ -1322,8 +1325,8 @@ grant execute on function public.claim_workflow_run_execution(uuid, uuid)
 
 -- Extends the lease of the executor that holds it, and returns when it now
 -- expires. Appending an event does the same, so this is for a run that stays
--- silent for a long time. A token that is not the current one is refused
--- (55L01), which tells a stale executor to stop.
+-- silent for a long time. A token that is not the current one, or whose lease
+-- has expired, is refused (55L01), which tells a stale executor to stop.
 create function public.renew_workflow_run_lease(
     p_run_id uuid,
     p_lease_token uuid
@@ -1356,6 +1359,7 @@ begin
     end if;
     if run.lease_token is null
         or p_lease_token is distinct from run.lease_token
+        or run.lease_expires_at <= pg_catalog.clock_timestamp()
     then
         raise exception 'The run is no longer held by this executor.'
             using errcode = '55L01';
