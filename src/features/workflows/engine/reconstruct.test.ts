@@ -216,6 +216,75 @@ function captured(action: () => unknown) {
     return undefined;
 }
 
+describe("text that could not have been saved", () => {
+    // Indexes: 0 started, 1-2 in, 3-4 ai, 5-6 up, 7-8 out, 9 succeeded.
+    const bad = [
+        ["a NUL character", "a\0b"],
+        ["an unpaired high surrogate", "a\uD800b"],
+        ["an unpaired low surrogate", "a\uDC00b"],
+    ] as const;
+
+    it.each(bad)("rejects %s in a node output", async (_name, text) => {
+        const events = change(4, { payload: { output: text } })(
+            (await run()).events,
+        );
+
+        expect(() => reconstruct(linear, events)).toThrow(/can't be saved/);
+    });
+
+    it.each(bad)("rejects %s in a node input", async (_name, text) => {
+        const events = change(3, { payload: { input: text } })(
+            (await run()).events,
+        );
+
+        expect(() => reconstruct(linear, events)).toThrow(/can't be saved/);
+    });
+
+    it.each(bad)("rejects %s in the run input", async (_name, text) => {
+        const { events } = await run();
+        const first = events[0];
+        if (first.type !== "run.started") throw new Error("unexpected");
+        const changed = change(0, {
+            payload: { ...first.payload, input: text },
+        })(events);
+
+        expect(() => reconstruct(linear, changed)).toThrow(ReplayError);
+    });
+
+    it.each(bad)("rejects %s in a failure message", async (_name, text) => {
+        const failing = (await run()).events.slice(0, 4);
+        const failed = [
+            ...failing,
+            {
+                ...failing[3],
+                seq: 5,
+                type: "node.failed",
+                payload: { error: { code: "NODE_FAILED", message: text } },
+            },
+        ];
+
+        expect(() => reconstruct(linear, failed)).toThrow(/can't be saved/);
+    });
+
+    it.each(bad)("rejects %s in the outputs of a finished run", async (_name, text) => {
+        const events = (await run()).events.map((event) =>
+            event.type === "run.succeeded"
+                ? { ...event, payload: { outputs: [{ nodeId: "out", output: text }] } }
+                : event.type === "node.completed" && event.nodeId !== "in"
+                  ? { ...event, payload: { output: text } }
+                  : event,
+        );
+
+        expect(() => reconstruct(linear, events)).toThrow(ReplayError);
+    });
+
+    it("accepts well-formed surrogate pairs", async () => {
+        const { events } = await run({ input: "hi 😀" });
+
+        expect(reconstruct(linear, events).status).toBe("reconstructed");
+    });
+});
+
 describe("a retry", () => {
     // run.started, in (2 events), then the agent started and never finished.
     const interrupted = async () => (await run()).events.slice(0, 4);

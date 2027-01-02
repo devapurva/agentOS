@@ -8,6 +8,7 @@ import {
     type LucideIcon,
 } from "lucide-react";
 import type { NodeRunStatus } from "@/features/workflows/run/run-state";
+import type { WorkflowEventType } from "@/features/workflows/engine/events";
 import type { WorkflowRunStatus } from "@/features/workflows/run/run-data";
 
 type Appearance = {
@@ -84,7 +85,7 @@ export const eventTypeLabels = {
     "run.resumed": "Run resumed",
     "run.succeeded": "Run succeeded",
     "run.failed": "Run failed",
-} as const;
+} as const satisfies Record<WorkflowEventType, string>;
 
 /** HH:MM:SS.mmm in the viewer's time zone, the same on every machine. */
 export function formatEventTime(timestamp: string) {

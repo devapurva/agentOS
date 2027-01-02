@@ -33,6 +33,7 @@ import {
     type RunState,
 } from "@/features/workflows/engine/types";
 import type { WorkflowEdge } from "@/features/workflows/workflows-data";
+import { isStorableText } from "@/features/workflows/workflows-schema";
 
 /**
  * What a resume has to do with a run:
@@ -106,6 +107,13 @@ export function reconstructRun(
         invalid(1, "the nodes do not match the workflow definition.");
     }
 
+    // The invariant normal execution enforces, held for what it wrote.
+    const storable = (seq: number, what: string, value: string | undefined) => {
+        if (value !== undefined && !isStorableText(value)) {
+            invalid(seq, `${what} contains characters that can't be saved.`);
+        }
+    };
+
     const results = new Map<string, NodeResult>();
     const outputs: NodeOutput[] = [];
     let failure: NodeFailure | undefined;
@@ -125,6 +133,10 @@ export function reconstructRun(
             invalid(seq, "a node ran that the run did not reach.");
             continue;
         }
+        storable(seq, "the node input", recorded.input);
+        storable(seq, "the node output", recorded.output);
+        storable(seq, "the error code", recorded.error?.code);
+        storable(seq, "the error message", recorded.error?.message);
         // A node that failed before it started has no input to compare.
         if (recorded.input !== undefined && recorded.input !== expected) {
             invalid(seq, "the node input does not match the earlier results.");
@@ -190,6 +202,9 @@ export function reconstructRun(
     }
 
     outputs.sort((a, b) => compareIds(a.nodeId, b.nodeId));
+    for (const { output } of state.outputs ?? []) {
+        storable(lastSeq, "the run output", output);
+    }
     if (
         state.status === "succeeded" &&
         JSON.stringify(state.outputs) !== JSON.stringify(outputs)
