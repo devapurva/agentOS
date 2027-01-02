@@ -20,20 +20,25 @@ import {
 } from "@/features/workflows/workflows-repository";
 import { createAgentWorkflowHandlers } from "@/features/workflows/workflows-run-agent-handler";
 import {
+    resumeWorkflowExecution,
     startWorkflowExecution,
+    type ResumeWorkflowExecutionResult,
     type StartWorkflowExecutionResult,
 } from "@/features/workflows/workflows-run-executor";
 import {
     WORKFLOW_RUN_MAX_EVENTS,
+    type WorkflowRunErrorKind,
     type WorkflowRunStatus,
 } from "@/features/workflows/workflows-runs-data";
 import {
     WorkflowRunRepositoryError,
     getActiveWorkflowRun,
+    decideWorkflowRunApproval,
     getWorkflowRun,
     listWorkflowRunEvents,
     markWorkflowRunInterrupted,
     requestWorkflowRunCancel,
+    requestWorkflowRunPause,
 } from "@/features/workflows/workflows-runs-repository";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -55,6 +60,11 @@ const startBodySchema = z.strictObject({
     // Length and characters are checked by the engine's own input rule, which
     // names the problem for the user.
     input: z.string(),
+});
+
+const decisionBodySchema = z.strictObject({
+    nodeId: z.string().min(1).max(64),
+    decision: z.enum(["approved", "rejected"]),
 });
 
 const afterSeqSchema = z
@@ -123,6 +133,33 @@ async function authenticate(): Promise<
     }
 }
 
+/** Refusals that the user can understand and that a retry will not change. */
+const conflicts: Partial<
+    Record<WorkflowRunErrorKind, { code: string; message: string }>
+> = {
+    run_ended: { code: "RUN_ENDED", message: "This run has already ended." },
+    lease_held: {
+        code: "RUN_BEING_EXECUTED",
+        message: "This run is still being executed.",
+    },
+    budget_exhausted: {
+        code: "RUN_BUDGET_EXHAUSTED",
+        message: "This run has used all its pauses or recoveries.",
+    },
+    limit_exceeded: {
+        code: "RUN_LIMIT_EXCEEDED",
+        message: "This run has too much event data to do that.",
+    },
+    approval_not_waiting: {
+        code: "APPROVAL_NOT_WAITING",
+        message: "No approval is waiting at that step.",
+    },
+    approval_decided: {
+        code: "APPROVAL_ALREADY_DECIDED",
+        message: "That approval has already been decided differently.",
+    },
+};
+
 /** Kinds only are logged: never messages, which may carry names or input. */
 function failed(operation: string, error: unknown) {
     if (error instanceof WorkflowRunRepositoryError) {
@@ -131,6 +168,8 @@ function failed(operation: string, error: unknown) {
         );
         if (error.kind === "unauthenticated") return unauthenticated();
         if (error.kind === "not_found") return notFound();
+        const conflict = conflicts[error.kind];
+        if (conflict) return problem(409, conflict.code, conflict.message);
     } else {
         console.error(`Workflow run ${operation} failed (kind: unexpected).`);
     }
@@ -183,6 +222,8 @@ function describeStart(result: StartWorkflowExecutionResult) {
             return problem(409, "TOO_MANY_RUNS", result.message);
         case "rate_limited":
             return problem(429, "RATE_LIMITED", result.message);
+        case "too_many_approvals":
+            return problem(422, "TOO_MANY_APPROVALS", result.message);
         case "not_found":
             return problem(404, "WORKFLOW_NOT_FOUND", result.message);
         case "unauthenticated":
@@ -259,8 +300,8 @@ export async function startRunHandler(
 }
 
 /**
- * The run of this workflow that is running, or null, with only what is needed
- * to reconnect to it. Read only: a run that looks stale is reported like any
+ * The run of this workflow that is active (running or paused), or null, with
+ * only what is needed to reconnect to it. Read only: a run that looks stale is reported like any
  * other, and is recovered only by an explicit request.
  */
 export async function activeRunHandler(
@@ -385,5 +426,163 @@ export async function recoverRunHandler(
         });
     } catch (error) {
         return failed("recover", error);
+    }
+}
+
+/**
+ * Asks a running run to pause at its next node boundary. Like a cancel, it is
+ * a request that has been accepted and not yet carried out; a run that is not
+ * running is left as it is.
+ */
+export async function pauseRunHandler(
+    _request: Request,
+    { params }: Params<{ id: string; runId: string }>,
+) {
+    const { id, runId } = await params;
+    const auth = await authenticate();
+    if ("response" in auth) return auth.response;
+
+    try {
+        const run = await loadOwnedRun(auth.supabase, auth.userId, id, runId);
+        if (!run) return notFound();
+        const status = await requestWorkflowRunPause(auth.supabase, runId);
+        return status === "running"
+            ? respond(202, { runId, status, pauseRequested: true })
+            : respond(200, { runId, status, pauseRequested: false });
+    } catch (error) {
+        return failed("pause", error);
+    }
+}
+
+/**
+ * Records the decision on the approval a paused run waits at. It does not
+ * continue the run, so a decision can be made and the run resumed later; the
+ * same decision again is answered the same way.
+ */
+export async function decideApprovalHandler(
+    request: Request,
+    { params }: Params<{ id: string; runId: string }>,
+) {
+    let body: unknown;
+    try {
+        const text = await request.text();
+        if (text.length > MAX_BODY_LENGTH) {
+            return problem(413, "REQUEST_TOO_LARGE", "The request is too large.");
+        }
+        body = JSON.parse(text);
+    } catch {
+        return problem(
+            400,
+            "INVALID_REQUEST",
+            "Provide a valid JSON request body.",
+        );
+    }
+    const parsed = decisionBodySchema.safeParse(body);
+    if (!parsed.success) {
+        return problem(
+            400,
+            "INVALID_REQUEST",
+            "The request must have nodeId and a decision of approved or rejected only.",
+        );
+    }
+
+    const { id, runId } = await params;
+    const auth = await authenticate();
+    if ("response" in auth) return auth.response;
+
+    try {
+        const run = await loadOwnedRun(auth.supabase, auth.userId, id, runId);
+        if (!run) return notFound();
+        const decision = await decideWorkflowRunApproval(
+            auth.supabase,
+            runId,
+            parsed.data.nodeId,
+            parsed.data.decision,
+        );
+        return respond(200, { runId, nodeId: parsed.data.nodeId, decision });
+    } catch (error) {
+        if (
+            error instanceof WorkflowRunRepositoryError &&
+            error.kind === "invalid_event"
+        ) {
+            console.error("Workflow run decide failed (kind: invalid_event).");
+            return problem(400, "INVALID_REQUEST", "The decision was refused.");
+        }
+        return failed("decide", error);
+    }
+}
+
+function describeResume(result: ResumeWorkflowExecutionResult, runId: string) {
+    switch (result.status) {
+        case "resumed":
+            return respond(202, { runId, status: "running", mode: result.mode });
+        case "approval_pending":
+            return respond(200, {
+                runId,
+                status: "paused",
+                approvalPending: true,
+            });
+        case "cancelled":
+            return respond(200, {
+                runId,
+                status: "cancelled",
+                approvalPending: false,
+            });
+        case "being_executed":
+            return problem(409, "RUN_BEING_EXECUTED", result.message);
+        case "run_ended":
+            return problem(409, "RUN_ENDED", result.message);
+        case "budget_exhausted":
+            return problem(409, "RUN_BUDGET_EXHAUSTED", result.message);
+        case "limit_exceeded":
+            return problem(409, "RUN_LIMIT_EXCEEDED", result.message);
+        case "not_found":
+            return notFound();
+        case "unauthenticated":
+            return unauthenticated();
+        case "error":
+            return internal();
+    }
+}
+
+/**
+ * Continues a paused run, or recovers one whose executor stopped, from its
+ * stored history, in the background like a start. A run waiting for an
+ * approval that has no decision is not run.
+ */
+export async function resumeRunHandler(
+    _request: Request,
+    { params }: Params<{ id: string; runId: string }>,
+) {
+    if (process.env[EXECUTION_ENABLED_VARIABLE] !== "true") {
+        return problem(
+            503,
+            "EXECUTION_DISABLED",
+            "Running workflows is not available yet.",
+        );
+    }
+    const { id, runId } = await params;
+    const auth = await authenticate();
+    if ("response" in auth) return auth.response;
+
+    try {
+        const run = await loadOwnedRun(auth.supabase, auth.userId, id, runId);
+        if (!run) return notFound();
+        const result = await resumeWorkflowExecution(
+            { runId },
+            {
+                supabase: auth.supabase,
+                handlers: ({ supabase, userId }) =>
+                    createAgentWorkflowHandlers({ supabase, userId }),
+            },
+        );
+        if (result.status === "resumed") {
+            // The promise never rejects. after() keeps the invocation alive
+            // for it, within the route's maximum duration.
+            after(() => result.completion);
+        }
+        return describeResume(result, runId);
+    } catch (error) {
+        return failed("resume", error);
     }
 }

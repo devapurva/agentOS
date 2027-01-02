@@ -51,6 +51,7 @@ const workflowMigrations = [
     "20261231000000_workflow_node_config.sql",
     "20270101000000_workflow_runs.sql",
     "20270102000000_workflow_run_concurrency_limit.sql",
+    "20270103000000_workflow_run_pause_resume.sql",
 ];
 const migrations = [...earlierMigrations, ...workflowMigrations];
 
@@ -102,7 +103,9 @@ afterAll(() => db.close());
 // themselves are tested in "the per-user limit on running runs" and "the
 // per-user rate limit".
 beforeEach(async () => {
-    await db.exec("delete from public.workflow_runs where status = 'running'");
+    await db.exec(
+        "delete from public.workflow_runs where status in ('running', 'paused')",
+    );
     await db.exec(
         "update public.workflow_runs set created_at = created_at - interval '1 day'",
     );
@@ -799,6 +802,14 @@ const restore = (row: StoredEvent) => ({
 });
 
 type Started = { run_id: string; status: string; created: boolean };
+type Claimed = {
+    outcome: "claimed" | "approval_pending" | "cancelled";
+    mode: "start" | "paused" | "interrupted" | null;
+    token: string | null;
+    last_event_seq: number;
+    expires_at: string | null;
+    run_status: string;
+};
 
 /** The run functions as called by one user, or by anon when the ID is null. */
 function runsApi(userId: string | null, database = db) {
@@ -812,7 +823,24 @@ function runsApi(userId: string | null, database = db) {
         call<{ status: string }>(`select ${sql} as status`, params).then(
             (row) => row.status,
         );
+    // The lease this caller holds on each run it has claimed, so that the
+    // tests that only care about events need not manage tokens.
+    const leases = new Map<string, string>();
+    const claim = async (runId: string, key: string | null = null) => {
+        const row = await call<Claimed>(
+            "select * from public.claim_workflow_run_execution($1, $2)",
+            [runId, key],
+        );
+        if (row.token) leases.set(runId, row.token);
+        return row;
+    };
+    const lease = async (runId: string) =>
+        leases.get(runId) ??
+        (await claim(runId)).token ??
+        crypto.randomUUID();
     return {
+        claim,
+        lease,
         start: (
             workflowId: string,
             key: string = crypto.randomUUID(),
@@ -823,11 +851,28 @@ function runsApi(userId: string | null, database = db) {
                 "select * from public.start_workflow_run($1, $2, $3, $4)",
                 [workflowId, revision, input, key],
             ),
-        append: (runId: string, event: unknown) =>
+        append: async (runId: string, event: unknown, token?: string | null) =>
             status(
-                "public.append_workflow_run_event($1, $2::text::jsonb)",
-                [runId, JSON.stringify(event)],
+                "public.append_workflow_run_event($1, $2::text::jsonb, $3)",
+                [
+                    runId,
+                    JSON.stringify(event),
+                    token === undefined ? await lease(runId) : token,
+                ],
             ),
+        pause: (runId: string) =>
+            status("public.request_workflow_run_pause($1)", [runId]),
+        decide: (runId: string, nodeId: string, decision: string) =>
+            status("public.decide_workflow_run_approval($1, $2, $3)", [
+                runId,
+                nodeId,
+                decision,
+            ]),
+        renew: (runId: string, token: string) =>
+            call<{ renewed: string }>(
+                "select public.renew_workflow_run_lease($1, $2) as renewed",
+                [runId, token],
+            ).then((row) => row.renewed),
         cancel: (runId: string) =>
             status("public.request_workflow_run_cancel($1)", [runId]),
         interrupt: (runId: string) =>
@@ -867,8 +912,12 @@ const owner = runsApi(OWNER);
 const other = runsApi(OTHER);
 const anon = runsApi(null);
 
-const startRun = async (workflowId?: string) =>
-    (await owner.start(workflowId ?? (await newWorkflow()))).run_id;
+/** A run as the executor has it: created, and claimed for its first event. */
+const startRun = async (workflowId?: string) => {
+    const { run_id } = await owner.start(workflowId ?? (await newWorkflow()));
+    await owner.lease(run_id);
+    return run_id;
+};
 
 /** Hand-written events, for histories the engine would not produce. */
 const makeEvent = (
@@ -933,6 +982,10 @@ const migrationConstant = (name: string) =>
     );
 const TERMINAL_RESERVE = migrationConstant("terminal_reserve");
 const SKIPPED_MAX = migrationConstant("skipped_max");
+// What every event other than those of a failing run leaves for the three
+// recoveries a run has, of run.resumed at 163 bytes each.
+const RESUMED_MAX = 163;
+const RESUME_SLACK = 3 * RESUMED_MAX;
 
 const setTotal = (runId: string, total: number) =>
     db.query(
@@ -1043,10 +1096,11 @@ describe("starting workflow runs", () => {
         expect(await outcome(startRun())).toBe("ok");
     });
 
-    it("keeps a run and its events when the workflow is deleted", async () => {
+    it("keeps an ended run and its events when the workflow is deleted", async () => {
         const workflowId = await newWorkflow();
         const runId = await startRun(workflowId);
         await owner.append(runId, started(runId));
+        await owner.append(runId, succeeded(runId, 2));
         const before = await readRun(runId);
 
         const deleted = await as(OWNER, () =>
@@ -1055,8 +1109,6 @@ describe("starting workflow runs", () => {
         expect(deleted.affectedRows).toBe(1);
 
         expect(await readRun(runId)).toEqual({ ...before, workflow_id: null });
-        // The run can still finish.
-        expect(await owner.append(runId, succeeded(runId, 2))).toBe("succeeded");
         expect(await readEvents(runId)).toHaveLength(2);
     });
 
@@ -1088,7 +1140,7 @@ describe("workflow run constraints", () => {
         ["an empty name", "workflow_name = ' '"],
         ["a negative revision", "workflow_revision = -1"],
         ["a negative sequence", "last_seq = -1"],
-        ["too many events", "last_seq = 403"],
+        ["too many events", "last_seq = 449"],
         ["too much event data", "event_bytes = 25165825"],
     ])("reject %s, even from the table owner", async (_case, set) => {
         const runId = await startRun();
@@ -1306,7 +1358,7 @@ describe("workflow run events", () => {
         );
     };
 
-    it("are limited to 402 per run, which a 200-node workflow needs", async () => {
+    it("are limited to 448 per run, of which a 200-node workflow needs 402", async () => {
         const { events, statuses, runId } = await execute({
             definition: chain(200),
         });
@@ -1326,17 +1378,17 @@ describe("workflow run events", () => {
         const extra = await startRun();
         await owner.append(extra, started(extra));
         await db.query(
-            "update public.workflow_runs set last_seq = 402 where id = $1",
+            "update public.workflow_runs set last_seq = 448 where id = $1",
             [extra],
         );
-        expect(await outcome(owner.append(extra, nodeStarted(extra, 403)))).toBe(
+        expect(await outcome(owner.append(extra, nodeStarted(extra, 449)))).toBe(
             LIMIT_EXCEEDED,
         );
         expect(
             await outcome(
                 db.query(
                     `insert into public.workflow_run_events
-                     values ($1, $2, 403, 'run.started', null, '{}', now())`,
+                     values ($1, $2, 449, 'run.started', null, '{}', now())`,
                     [extra, OWNER],
                 ),
             ),
@@ -1437,16 +1489,19 @@ describe("workflow run events", () => {
         }, 60_000);
 
         it("lets non-terminal events use everything else", async () => {
-            const large = nodeStarted(
+            // Not a node.started, which also leaves room to start again.
+            const large = makeEvent(
                 "00000000-0000-4000-8000-000000000000",
                 2,
-                "é".repeat(1024 * 1024),
+                "node.completed",
+                { output: "é".repeat(1024 * 1024) },
+                { nodeId: "a" },
             );
             const bytes = await eventBytes(large);
             // Bytes, not characters.
             expect(bytes).toBeGreaterThan(2 * 1024 * 1024);
 
-            const refused = await runWith(unusable - bytes + 1);
+            const refused = await runWith(unusable - RESUME_SLACK - bytes + 1);
             expect(
                 await outcome(
                     owner.append(refused, { ...large, runId: refused }),
@@ -1454,16 +1509,18 @@ describe("workflow run events", () => {
             ).toBe(LIMIT_EXCEEDED);
             expect(await readEvents(refused)).toHaveLength(1);
 
-            const fits = await runWith(unusable - bytes);
+            const fits = await runWith(unusable - RESUME_SLACK - bytes);
             expect(
                 await owner.append(fits, { ...large, runId: fits }),
             ).toBe("running");
-            expect((await readRun(fits)).event_bytes).toBe(unusable);
+            expect((await readRun(fits)).event_bytes).toBe(
+                unusable - RESUME_SLACK,
+            );
             // The largest success still fits after it.
             const last = maximumSucceeded(fits, 3);
             expect(await owner.append(fits, last)).toBe("succeeded");
             expect((await readRun(fits)).event_bytes).toBe(
-                unusable + (await eventBytes(last)),
+                unusable - RESUME_SLACK + (await eventBytes(last)),
             );
             expect((await readRun(fits)).event_bytes).toBeLessThanOrEqual(
                 TOTAL_LIMIT,
@@ -1537,8 +1594,9 @@ describe("workflow run events", () => {
                     { nodeId: "a" },
                 );
             const size = await eventBytes(failure(crypto.randomUUID()));
-            // What node.failed leaves room for: itself again, and the skips.
-            const room = size + skips * SKIPPED_MAX;
+            // What node.failed leaves room for: itself again, the skips, and
+            // the run.resumed of each recovery the run has left.
+            const room = size + skips * SKIPPED_MAX + RESUME_SLACK;
 
             // One byte too many for the room, so the failure is not accepted.
             const tooLate = await runWith(TOTAL_LIMIT - size - room + 1);
@@ -1693,9 +1751,11 @@ describe("event validation agrees with workflowEventSchema", () => {
             );
         }
         // SQL NULL rather than JSON null.
+        const token = await owner.lease(runId);
         const sqlNull = as(OWNER, () =>
-            db.query("select public.append_workflow_run_event($1, null)", [
+            db.query("select public.append_workflow_run_event($1, null, $2)", [
                 runId,
+                token,
             ]),
         );
         expect(await outcome(sqlNull)).toBe(CHECK_VIOLATION);
@@ -1798,7 +1858,12 @@ describe("interrupted workflow runs", () => {
     const silentFor = (runId: string, interval: string) =>
         db.query(
             `update public.workflow_runs
-             set heartbeat_at = clock_timestamp() - $2::interval where id = $1`,
+             set heartbeat_at = clock_timestamp() - $2::interval,
+                 lease_expires_at = case
+                     when lease_expires_at is not null
+                         then clock_timestamp() - $2::interval
+                 end
+             where id = $1`,
             [runId, interval],
         );
 
@@ -1895,6 +1960,10 @@ describe("access to workflow runs", () => {
             () => anon.append(runId, nodeStarted(runId, 2)),
             () => anon.cancel(runId),
             () => anon.interrupt(runId),
+            () => anon.claim(runId),
+            () => anon.renew(runId, runId),
+            () => anon.pause(runId),
+            () => anon.decide(runId, "a", "approved"),
         ]) {
             expect(await outcome(call())).toBe(DENIED);
         }
@@ -1904,7 +1973,11 @@ describe("access to workflow runs", () => {
         try {
             for (const sql of [
                 `public.start_workflow_run('${runId}', 1, '', '${runId}')`,
-                `public.append_workflow_run_event('${runId}', '{}')`,
+                `public.append_workflow_run_event('${runId}', '{}', null)`,
+                `public.claim_workflow_run_execution('${runId}', null)`,
+                `public.renew_workflow_run_lease('${runId}', '${runId}')`,
+                `public.request_workflow_run_pause('${runId}')`,
+                `public.decide_workflow_run_approval('${runId}', 'a', 'approved')`,
                 `public.request_workflow_run_cancel('${runId}')`,
                 `public.mark_workflow_run_interrupted('${runId}')`,
             ]) {
@@ -2014,7 +2087,8 @@ describe("workflows privileges", () => {
         for (const table of ["workflow_runs", "workflow_run_events"]) {
             expect(await privileges(database, `public.${table}`)).toEqual({
                 ...EXPECTED,
-                authenticated: ["SELECT"],
+                // The runs are readable by column, see the test below.
+                authenticated: table === "workflow_runs" ? [] : ["SELECT"],
             });
         }
     });
@@ -2049,9 +2123,20 @@ describe("workflows privileges", () => {
 
     const RUN_FUNCTIONS = [
         "append_workflow_run_event",
+        "claim_workflow_run_execution",
+        "decide_workflow_run_approval",
         "mark_workflow_run_interrupted",
+        "renew_workflow_run_lease",
         "request_workflow_run_cancel",
+        "request_workflow_run_pause",
         "start_workflow_run",
+    ];
+    // Called by the functions above, as their owner, and by nobody else.
+    const INTERNAL_FUNCTIONS = [
+        "workflow_run_cancel_now",
+        "workflow_run_event_is_valid",
+        "workflow_run_store_event",
+        "workflow_run_timestamp",
     ];
 
     it.each<[string, PGlite]>([
@@ -2080,11 +2165,11 @@ describe("workflows privileges", () => {
                 definer: true,
                 config: ['search_path=""'],
             })),
-            {
-                name: "workflow_run_event_is_valid",
+            ...INTERNAL_FUNCTIONS.map((name) => ({
+                name,
                 definer: false,
                 config: ['search_path=""'],
-            },
+            })),
         ]);
         for (const { name, signature } of rows) {
             expect(await executors(database, signature)).toEqual(
@@ -2092,6 +2177,47 @@ describe("workflows privileges", () => {
             );
         }
     });
+
+    it.each<[string, PGlite]>([
+        ["no default table grants", db],
+        ["permissive defaults of another migration role", permissive],
+    ])(
+        "locks down the trigger function that guards workflow deletion with %s",
+        async (_case, database) => {
+            // Its name has no workflow_run in it, so the test above does not
+            // find it.
+            const { rows } = await database.query<{
+                signature: string;
+                definer: boolean;
+                config: string[];
+                trigger: string;
+                enabled: string;
+                timing: number;
+            }>(
+                `select p.oid::regprocedure::text as signature,
+                        p.prosecdef as definer, p.proconfig as config,
+                        t.tgname as trigger, t.tgenabled as enabled,
+                        t.tgtype as timing
+                 from pg_proc p
+                 join pg_trigger t on t.tgfoid = p.oid
+                 where p.pronamespace = 'public'::regnamespace
+                     and p.proname = 'prevent_workflow_delete_with_active_runs'
+                     and t.tgrelid = 'public.workflows'::regclass
+                     and not t.tgisinternal`,
+            );
+            expect(rows).toHaveLength(1);
+            expect(rows[0]).toMatchObject({
+                definer: true,
+                config: ['search_path=""'],
+                trigger: "workflows_prevent_delete_with_active_runs",
+                enabled: "O",
+            });
+            // tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16.
+            expect(rows[0].timing & (1 | 2 | 4 | 8 | 16)).toBe(1 | 2 | 8);
+            // Called by the trigger as its owner, and by nobody else.
+            expect(await executors(database, rows[0].signature)).toEqual([]);
+        },
+    );
 
     it("supports runs when the functions' owner is not a superuser", async () => {
         const { rows } = await permissive.query<{ id: string }>(
@@ -2108,13 +2234,13 @@ describe("workflows privileges", () => {
         expect(
             await outcome(runsApi(OTHER, permissive).cancel(runId)),
         ).toBe(NOT_FOUND);
+        expect(await api.append(runId, failed(runId, 2, "RUN_CANCELLED"))).toBe(
+            "cancelled",
+        );
         await as(
             OWNER,
             () => permissive.query("delete from public.workflows"),
             permissive,
-        );
-        expect(await api.append(runId, failed(runId, 2, "RUN_CANCELLED"))).toBe(
-            "cancelled",
         );
         const visible = await as(
             OWNER,
@@ -2322,7 +2448,7 @@ describe("the per-user limit on running runs", () => {
         const first = source.indexOf(lookup);
         const lock = source.indexOf("pg_catalog.pg_advisory_xact_lock");
         const second = source.indexOf(lookup, lock);
-        const count = source.indexOf("pg_catalog.count(*)");
+        const count = source.indexOf("active.status in");
         const inserted = source.indexOf("insert into public.workflow_runs");
 
         expect(first).toBeGreaterThan(-1);
@@ -2466,6 +2592,8 @@ describe("the per-user rate limit", () => {
         const key = crypto.randomUUID();
         const original = await owner.start(workflowId, key);
         await fillWindow(OWNER, LIMIT - 1);
+        // A workflow with a run that has not ended cannot be deleted.
+        await owner.cancel(original.run_id);
         await db.query("delete from public.workflows where id = $1", [workflowId]);
 
         expect(await owner.start(workflowId, key)).toMatchObject({
@@ -2543,7 +2671,7 @@ describe("the per-user rate limit", () => {
         const lookup = "runs.idempotency_key = p_idempotency_key";
         const lock = source.indexOf("pg_catalog.pg_advisory_xact_lock");
         const second = source.indexOf(lookup, lock);
-        const concurrency = source.indexOf("running.status = 'running'");
+        const concurrency = source.indexOf("active.status in");
         const rate = source.indexOf("recent.created_at");
         const inserted = source.indexOf("insert into public.workflow_runs");
 
@@ -2559,5 +2687,1598 @@ describe("the per-user rate limit", () => {
             "select indexdef from pg_indexes where indexname = 'workflow_runs_user_id_created_at_idx'",
         );
         expect(rows[0]?.indexdef).toContain("(user_id, created_at DESC)");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Pausing, approvals and leases (20270103000000_workflow_run_pause_resume).
+//
+// PGlite has a single connection, so these tests prove what each statement
+// does and what state it leaves. They do not prove that two concurrent
+// connections are serialised by the run's row lock; that needs a real
+// PostgreSQL with two sessions.
+// ---------------------------------------------------------------------------
+
+const LEASE_LOST = "55L01";
+const NO_APPROVAL = "55L02";
+const DECISION_CONFLICT = "55L03";
+const BUDGET_EXHAUSTED = "54430";
+const LIVE_LEASE = "55006";
+const DELETE_BLOCKED = "23503";
+
+const waitingEvent = (runId: string, seq: number, nodeId = "a") =>
+    makeEvent(runId, seq, "node.waiting", {}, { nodeId });
+const pausedEvent = (runId: string, seq: number, reason = "approval") =>
+    makeEvent(runId, seq, "run.paused", { reason });
+const resumedEvent = (runId: string, seq: number, reason = "paused") =>
+    makeEvent(runId, seq, "run.resumed", { reason });
+const decidedEvent = (runId: string, seq: number, decision = "approved") =>
+    makeEvent(runId, seq, "approval.decided", { decision }, { nodeId: "a" });
+const completedEvent = (runId: string, seq: number, output = "x") =>
+    makeEvent(runId, seq, "node.completed", { output }, { nodeId: "a" });
+
+const expireLease = (runId: string) =>
+    db.query(
+        `update public.workflow_runs
+         set lease_expires_at = clock_timestamp() - interval '1 second'
+         where id = $1`,
+        [runId],
+    );
+
+/** A run that has started node a and recorded that it waits for approval. */
+const waitingRun = async () => {
+    const runId = await startRun();
+    await owner.append(runId, started(runId));
+    await owner.append(runId, nodeStarted(runId, 2));
+    await owner.append(runId, waitingEvent(runId, 3));
+    return runId;
+};
+
+/** The same, paused for the approval. */
+const pausedForApproval = async () => {
+    const runId = await waitingRun();
+    expect(await owner.append(runId, pausedEvent(runId, 4))).toBe("paused");
+    return runId;
+};
+
+const validEvent = async (event: unknown) =>
+    (
+        await db.query<{ ok: boolean }>(
+            "select public.workflow_run_event_is_valid($1::text::jsonb) as ok",
+            [JSON.stringify(event)],
+        )
+    ).rows[0].ok;
+
+describe("the events of pausing and approvals", () => {
+    const id = "00000000-0000-4000-8000-000000000001";
+
+    it.each<[string, unknown]>([
+        ["node.waiting", waitingEvent(id, 3)],
+        ["approval.decided approved", decidedEvent(id, 5, "approved")],
+        ["approval.decided rejected", decidedEvent(id, 5, "rejected")],
+        ["run.paused for an approval", pausedEvent(id, 4, "approval")],
+        ["run.paused by a request", pausedEvent(id, 4, "manual")],
+        ["run.resumed from a pause", resumedEvent(id, 6, "paused")],
+        ["run.resumed after an interruption", resumedEvent(id, 6, "interrupted")],
+    ])("accepts %s", async (_name, event) => {
+        expect(await validEvent(event)).toBe(true);
+        expect(workflowEventSchema.safeParse(event).success).toBe(true);
+    });
+
+    it.each<[string, unknown]>([
+        ["node.waiting with a payload", makeEvent(id, 3, "node.waiting", { x: 1 }, { nodeId: "a" })],
+        ["node.waiting without a node", makeEvent(id, 3, "node.waiting", {})],
+        ["node.waiting with a null payload", makeEvent(id, 3, "node.waiting", null, { nodeId: "a" })],
+        ["approval.decided without a decision", makeEvent(id, 5, "approval.decided", {}, { nodeId: "a" })],
+        ["approval.decided with another decision", decidedEvent(id, 5, "maybe")],
+        ["approval.decided with a number", makeEvent(id, 5, "approval.decided", { decision: 1 }, { nodeId: "a" })],
+        ["approval.decided with an extra field", makeEvent(id, 5, "approval.decided", { decision: "approved", by: "x" }, { nodeId: "a" })],
+        ["approval.decided without a node", makeEvent(id, 5, "approval.decided", { decision: "approved" })],
+        ["run.paused without a reason", makeEvent(id, 4, "run.paused", {})],
+        ["run.paused with another reason", pausedEvent(id, 4, "cancel")],
+        ["run.paused with an extra field", makeEvent(id, 4, "run.paused", { reason: "manual", x: 1 })],
+        ["run.paused with a node", makeEvent(id, 4, "run.paused", { reason: "manual" }, { nodeId: "a" })],
+        ["run.resumed without a reason", makeEvent(id, 6, "run.resumed", {})],
+        ["run.resumed with another reason", resumedEvent(id, 6, "approval")],
+        ["run.resumed with an extra field", makeEvent(id, 6, "run.resumed", { reason: "paused", x: 1 })],
+        ["run.resumed with a node", makeEvent(id, 6, "run.resumed", { reason: "paused" }, { nodeId: "a" })],
+    ])("refuses %s", async (_name, event) => {
+        expect(await validEvent(event)).toBe(false);
+        expect(workflowEventSchema.safeParse(event).success).toBe(false);
+    });
+
+    it("stores a node ID only for the events that have one", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        for (const [type, payload] of [
+            ["run.paused", { reason: "manual" }],
+            ["run.resumed", { reason: "paused" }],
+        ] as const) {
+            await expect(
+                db.query(
+                    `insert into public.workflow_run_events
+                         (run_id, user_id, seq, type, node_id, payload, created_at)
+                     values ($1, $2, 2, $3, 'a', $4::text::jsonb, now())`,
+                    [runId, OWNER, type, JSON.stringify(payload)],
+                ),
+            ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+        }
+        await expect(
+            db.query(
+                `insert into public.workflow_run_events
+                     (run_id, user_id, seq, type, node_id, payload, created_at)
+                 values ($1, $2, 2, 'node.waiting', null, '{}'::jsonb, now())`,
+                [runId, OWNER],
+            ),
+        ).rejects.toMatchObject({ code: CHECK_VIOLATION });
+    });
+});
+
+describe("claiming a run for execution", () => {
+    it("claims a new run to start it", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        const claim = await owner.claim(run_id);
+        expect(claim).toMatchObject({
+            outcome: "claimed",
+            mode: "start",
+            last_event_seq: 0,
+            run_status: "running",
+        });
+        expect(claim.token).toEqual(expect.any(String));
+        expect(new Date(claim.expires_at as string).getTime()).toBeGreaterThan(
+            Date.now(),
+        );
+        expect((await readRun(run_id)).lease_token).toBe(claim.token);
+    });
+
+    it("refuses a second claim while the lease is live", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        await owner.claim(run_id);
+        expect(await outcome(owner.claim(run_id))).toBe(LIVE_LEASE);
+        expect(await outcome(owner.claim(run_id, crypto.randomUUID()))).toBe(
+            LIVE_LEASE,
+        );
+    });
+
+    it("answers a repeated claim with its key by the same lease", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        const key = crypto.randomUUID();
+        const first = await owner.claim(run_id, key);
+        const again = await owner.claim(run_id, key);
+        expect(again).toEqual(first);
+        // Another key is another claimant.
+        expect(await outcome(owner.claim(run_id, crypto.randomUUID()))).toBe(
+            LIVE_LEASE,
+        );
+    });
+
+    it("does not keep the claim key of a run once it has ended", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        const key = crypto.randomUUID();
+        await owner.claim(run_id, key);
+        await owner.append(run_id, started(run_id));
+        await owner.append(run_id, failed(run_id, 2, "NODE_FAILED"));
+        expect(await outcome(owner.claim(run_id, key))).toBe(NOT_READY);
+        expect(await readRun(run_id)).toMatchObject({
+            lease_token: null,
+            lease_expires_at: null,
+            lease_claim_key: null,
+        });
+    });
+
+    it("claims a run whose lease has expired as an interruption", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, nodeStarted(runId, 2));
+        await expireLease(runId);
+
+        const claim = await owner.claim(runId);
+        expect(claim).toMatchObject({
+            outcome: "claimed",
+            mode: "interrupted",
+            last_event_seq: 2,
+        });
+        expect(await readRun(runId)).toMatchObject({
+            recovery_count: 1,
+            resume_reason: "interrupted",
+        });
+    });
+
+    it("demands run.resumed as the first event after a claim", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, nodeStarted(runId, 2));
+        await expireLease(runId);
+        await owner.claim(runId);
+
+        expect(
+            await outcome(owner.append(runId, completedEvent(runId, 3))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(
+            await outcome(owner.append(runId, resumedEvent(runId, 3, "paused"))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(
+            await owner.append(runId, resumedEvent(runId, 3, "interrupted")),
+        ).toBe("running");
+        expect((await readRun(runId)).resume_reason).toBeNull();
+        // It is not an event a run may record on its own.
+        expect(
+            await outcome(owner.append(runId, resumedEvent(runId, 4, "interrupted"))),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("allows three recoveries and no fourth", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        let seq = 2;
+        for (let recovery = 1; recovery <= 3; recovery++) {
+            await expireLease(runId);
+            expect((await owner.claim(runId)).mode).toBe("interrupted");
+            await owner.append(runId, resumedEvent(runId, seq++, "interrupted"));
+            expect((await readRun(runId)).recovery_count).toBe(recovery);
+        }
+        await expireLease(runId);
+        expect(await outcome(owner.claim(runId))).toBe(BUDGET_EXHAUSTED);
+        // Nothing was changed by the refusal, so the run can still be ended.
+        expect((await readRun(runId)).recovery_count).toBe(3);
+        await db.query(
+            `update public.workflow_runs
+             set heartbeat_at = clock_timestamp() - interval '1 hour'
+             where id = $1`,
+            [runId],
+        );
+        expect(await owner.interrupt(runId)).toBe("failed");
+    });
+
+    it("refuses a run that has ended", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, succeeded(runId, 2));
+        expect(await outcome(owner.claim(runId))).toBe(NOT_READY);
+    });
+
+    it("refuses another user's run", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        expect(await outcome(other.claim(run_id))).toBe(NOT_FOUND);
+        expect(await outcome(owner.claim(crypto.randomUUID()))).toBe(NOT_FOUND);
+    });
+
+    it("cancels a run that nobody is executing, when that was asked", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        expect(await owner.cancel(runId)).toBe("running");
+        await expireLease(runId);
+
+        expect(await owner.claim(runId)).toMatchObject({
+            outcome: "cancelled",
+            token: null,
+            run_status: "cancelled",
+        });
+        expect(await readRun(runId)).toMatchObject({ status: "cancelled" });
+    });
+});
+
+describe("fencing by the lease token", () => {
+    it("refuses events from an executor that has lost its lease", async () => {
+        const runId = await startRun();
+        const stale = await owner.lease(runId);
+        await owner.append(runId, started(runId), stale);
+        await expireLease(runId);
+        const fresh = await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 2, "interrupted"), fresh.token);
+
+        expect(
+            await outcome(owner.append(runId, nodeStarted(runId, 3), stale)),
+        ).toBe(LEASE_LOST);
+        expect(
+            await owner.append(runId, nodeStarted(runId, 3), fresh.token),
+        ).toBe("running");
+        expect((await readEvents(runId)).map((e) => e.seq)).toEqual([1, 2, 3]);
+    });
+
+    it.each<[string, string | null]>([
+        ["no token", null],
+        ["a token nobody holds", "00000000-0000-4000-8000-0000000000aa"],
+    ])("refuses %s", async (_name, token) => {
+        const runId = await startRun();
+        expect(await outcome(owner.append(runId, started(runId), token))).toBe(
+            LEASE_LOST,
+        );
+        expect(await readEvents(runId)).toHaveLength(0);
+    });
+
+    it("refuses the old two-argument function, which is gone", async () => {
+        const { rows } = await db.query(
+            `select 1 from pg_proc
+             where proname = 'append_workflow_run_event'
+                 and pronargs = 2`,
+        );
+        expect(rows).toEqual([]);
+    });
+
+    it("lets a token take effect even after its expiry, until it is replaced", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await owner.append(runId, started(runId), token);
+        await expireLease(runId);
+        // Expiry only makes the run claimable; the token still decides.
+        expect(await owner.append(runId, nodeStarted(runId, 2), token)).toBe(
+            "running",
+        );
+    });
+
+    it("renews a lease, and only for its holder", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await expireLease(runId);
+        const before = new Date((await readRun(runId)).lease_expires_at as Date);
+
+        const renewed = new Date(await owner.renew(runId, token));
+        expect(renewed.getTime()).toBeGreaterThan(Date.now());
+        expect(renewed.getTime()).toBeGreaterThan(before.getTime());
+        expect(await outcome(owner.claim(runId))).toBe(LIVE_LEASE);
+
+        expect(
+            await outcome(owner.renew(runId, "00000000-0000-4000-8000-0000000000aa")),
+        ).toBe(LEASE_LOST);
+        expect(await outcome(other.renew(runId, token))).toBe(NOT_FOUND);
+    });
+
+    it("does not renew the lease of a run that has ended", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await owner.append(runId, started(runId), token);
+        await owner.append(runId, succeeded(runId, 2), token);
+        expect(await outcome(owner.renew(runId, token))).toBe(NOT_READY);
+    });
+
+    it("renews the lease with every event", async () => {
+        const runId = await startRun();
+        await expireLease(runId);
+        await owner.append(runId, started(runId));
+        expect(
+            new Date((await readRun(runId)).lease_expires_at as Date).getTime(),
+        ).toBeGreaterThan(Date.now());
+    });
+});
+
+describe("approvals", () => {
+    it("pauses the run when the approval starts waiting", async () => {
+        const runId = await pausedForApproval();
+        expect(await readRun(runId)).toMatchObject({
+            status: "paused",
+            pause_reason: "approval",
+            waiting_node_id: "a",
+            approval_decision: null,
+            lease_token: null,
+            lease_expires_at: null,
+            lease_claim_key: null,
+            wait_count: 1,
+            pause_count: 0,
+            paused_at: expect.any(Date),
+        });
+    });
+
+    it("refuses events that skip the approval", async () => {
+        const runId = await waitingRun();
+        expect(
+            await outcome(owner.append(runId, completedEvent(runId, 4))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(
+            await outcome(owner.append(runId, nodeStarted(runId, 4))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(
+            await outcome(owner.append(runId, pausedEvent(runId, 4, "manual"))),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("refuses a pause for an approval that is not waiting", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, nodeStarted(runId, 2));
+        expect(
+            await outcome(owner.append(runId, pausedEvent(runId, 3, "approval"))),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("refuses writes to a paused run, which holds no lease", async () => {
+        const runId = await pausedForApproval();
+        expect(
+            await outcome(owner.append(runId, resumedEvent(runId, 5), null)),
+        ).toBe(LEASE_LOST);
+    });
+
+    it("records an approval, and continues it as its own output", async () => {
+        const runId = await pausedForApproval();
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+        expect(await readRun(runId)).toMatchObject({
+            status: "paused",
+            approval_decision: "approved",
+            last_seq: 5,
+        });
+        const decision = (await readEvents(runId)).at(-1);
+        expect(decision).toMatchObject({
+            seq: 5,
+            type: "approval.decided",
+            node_id: "a",
+            payload: { decision: "approved" },
+        });
+
+        const claim = await owner.claim(runId);
+        expect(claim).toMatchObject({
+            outcome: "claimed",
+            mode: "paused",
+            last_event_seq: 5,
+            run_status: "running",
+        });
+        // A wrong first event, then the right one.
+        expect(
+            await outcome(owner.append(runId, completedEvent(runId, 6))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(await owner.append(runId, resumedEvent(runId, 6, "paused"))).toBe(
+            "running",
+        );
+        expect(await readRun(runId)).toMatchObject({
+            pause_reason: null,
+            waiting_node_id: "a",
+            approval_decision: "approved",
+            resume_reason: null,
+            paused_at: null,
+        });
+        expect(
+            await outcome(owner.append(runId, failed(runId, 7, "NODE_FAILED"))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(await owner.append(runId, completedEvent(runId, 7))).toBe("running");
+        expect(await readRun(runId)).toMatchObject({
+            waiting_node_id: null,
+            approval_decision: null,
+        });
+        expect(await owner.append(runId, succeeded(runId, 8))).toBe("succeeded");
+    });
+
+    it("refuses an approved approval that completes differently", async () => {
+        const runId = await pausedForApproval();
+        await owner.decide(runId, "a", "approved");
+        await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 6));
+        expect(
+            await outcome(
+                owner.append(
+                    runId,
+                    failed(runId, 7, "APPROVAL_REJECTED", "Rejected"),
+                ),
+            ),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(
+            await outcome(
+                owner.append(
+                    runId,
+                    makeEvent(runId, 7, "node.completed", { output: "x", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }, { nodeId: "a" }),
+                ),
+            ),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("fails a rejected approval as APPROVAL_REJECTED only", async () => {
+        const runId = await pausedForApproval();
+        expect(await owner.decide(runId, "a", "rejected")).toBe("rejected");
+        await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 6));
+        expect(
+            await outcome(owner.append(runId, completedEvent(runId, 7))),
+        ).toBe(OUT_OF_SEQUENCE);
+        const rejected = makeEvent(
+            runId,
+            7,
+            "node.failed",
+            { error: { code: "APPROVAL_REJECTED", message: "Rejected" } },
+            { nodeId: "a" },
+        );
+        expect(await owner.append(runId, rejected)).toBe("running");
+        expect(await readRun(runId)).toMatchObject({
+            waiting_node_id: null,
+            approval_decision: null,
+        });
+        expect(
+            await owner.append(runId, failed(runId, 8, "APPROVAL_REJECTED", "Rejected")),
+        ).toBe("failed");
+    });
+
+    it("writes the decision event only through its own function", async () => {
+        const runId = await pausedForApproval();
+        expect(
+            await outcome(owner.append(runId, decidedEvent(runId, 5), null)),
+        ).toBe(LEASE_LOST);
+        await owner.decide(runId, "a", "approved");
+        await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 6));
+        expect(
+            await outcome(owner.append(runId, decidedEvent(runId, 7, "rejected"))),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("decides idempotently, and refuses a different decision", async () => {
+        const runId = await pausedForApproval();
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+        expect(await readEvents(runId)).toHaveLength(5);
+        expect(await outcome(owner.decide(runId, "a", "rejected"))).toBe(
+            DECISION_CONFLICT,
+        );
+
+        // Still so once the run has gone on, and even after it ended.
+        await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 6));
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+        expect(await outcome(owner.decide(runId, "a", "rejected"))).toBe(
+            DECISION_CONFLICT,
+        );
+        await owner.append(runId, completedEvent(runId, 7));
+        await owner.append(runId, succeeded(runId, 8));
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+        expect(await readEvents(runId)).toHaveLength(8);
+    });
+
+    it("refuses a decision where no approval is waiting", async () => {
+        const running = await waitingRun();
+        // Waiting, but not paused yet.
+        expect(await outcome(owner.decide(running, "a", "approved"))).toBe(
+            NO_APPROVAL,
+        );
+        const paused = await pausedForApproval();
+        expect(await outcome(owner.decide(paused, "b", "approved"))).toBe(
+            NO_APPROVAL,
+        );
+        const plain = await startRun();
+        await owner.append(plain, started(plain));
+        expect(await outcome(owner.decide(plain, "a", "approved"))).toBe(
+            NO_APPROVAL,
+        );
+    });
+
+    it("refuses a malformed decision and another user's run", async () => {
+        const runId = await pausedForApproval();
+        expect(await outcome(owner.decide(runId, "a", "maybe"))).toBe(
+            CHECK_VIOLATION,
+        );
+        expect(await outcome(owner.decide(runId, "", "approved"))).toBe(
+            CHECK_VIOLATION,
+        );
+        expect(await outcome(other.decide(runId, "a", "approved"))).toBe(NOT_FOUND);
+        expect(await outcome(owner.decide(crypto.randomUUID(), "a", "approved"))).toBe(
+            NOT_FOUND,
+        );
+        expect((await readRun(runId)).approval_decision).toBeNull();
+    });
+
+    it("answers a claim with no decision as pending, and changes nothing", async () => {
+        const runId = await pausedForApproval();
+        const before = await readRun(runId);
+        expect(await owner.claim(runId)).toMatchObject({
+            outcome: "approval_pending",
+            token: null,
+            run_status: "paused",
+        });
+        expect(await readRun(runId)).toEqual(before);
+    });
+
+    it("repairs a run that waits but was not paused, without raising", async () => {
+        const runId = await waitingRun();
+        await expireLease(runId);
+
+        const claim = await owner.claim(runId);
+        expect(claim).toMatchObject({
+            outcome: "approval_pending",
+            token: null,
+            last_event_seq: 4,
+            run_status: "paused",
+        });
+        const repaired = (await readEvents(runId)).at(-1);
+        expect(repaired).toMatchObject({
+            seq: 4,
+            type: "run.paused",
+            node_id: null,
+            payload: { reason: "approval" },
+        });
+        expect(await readRun(runId)).toMatchObject({
+            status: "paused",
+            pause_reason: "approval",
+            waiting_node_id: "a",
+            lease_token: null,
+            last_seq: 4,
+        });
+        // The repair is done once; the run can then be decided and resumed.
+        expect(await owner.claim(runId)).toMatchObject({
+            outcome: "approval_pending",
+            last_event_seq: 4,
+        });
+        expect(await readEvents(runId)).toHaveLength(4);
+        expect(await owner.decide(runId, "a", "approved")).toBe("approved");
+    });
+
+    it("clears the approval state of a waiting run that is marked interrupted", async () => {
+        const runId = await waitingRun();
+        await expireLease(runId);
+        await db.query(
+            `update public.workflow_runs
+             set heartbeat_at = clock_timestamp() - interval '1 hour'
+             where id = $1`,
+            [runId],
+        );
+        expect(await owner.interrupt(runId)).toBe("failed");
+        expect(await readRun(runId)).toMatchObject({
+            status: "failed",
+            waiting_node_id: null,
+            lease_token: null,
+            pause_reason: null,
+        });
+    });
+
+    it("uses at most five approvals in a run", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        let seq = 2;
+        // Each node runs once, so each approval is at its own node.
+        const at = (id: string) => ({ nodeId: id });
+        for (let approval = 1; approval <= 5; approval++) {
+            const id = `ap${approval}`;
+            await owner.append(
+                runId,
+                makeEvent(runId, seq++, "node.started", { input: "x" }, at(id)),
+            );
+            await owner.append(runId, waitingEvent(runId, seq++, id));
+            await owner.append(runId, pausedEvent(runId, seq++));
+            await owner.decide(runId, id, "approved");
+            seq++;
+            await owner.claim(runId);
+            await owner.append(runId, resumedEvent(runId, seq++));
+            await owner.append(
+                runId,
+                makeEvent(runId, seq++, "node.completed", { output: "x" }, at(id)),
+            );
+            expect((await readRun(runId)).wait_count).toBe(approval);
+        }
+        await owner.append(
+            runId,
+            makeEvent(runId, seq++, "node.started", { input: "x" }, { nodeId: "ap6" }),
+        );
+        expect(
+            await outcome(owner.append(runId, waitingEvent(runId, seq, "ap6"))),
+        ).toBe(BUDGET_EXHAUSTED);
+    });
+
+    it("refuses to start a workflow with more than five approvals", async () => {
+        const nodes = Array.from({ length: 6 }, (_, i) =>
+            engine.node(`ap${i}`, "approval"),
+        );
+        const workflow = await newWorkflow(engine.definition(nodes, []));
+        expect(await outcome(owner.start(workflow))).toBe(LIMIT_EXCEEDED);
+    });
+});
+
+describe("manual pauses", () => {
+    const begin = async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, nodeStarted(runId, 2));
+        return runId;
+    };
+
+    it("records a request, and pauses when the engine writes the event", async () => {
+        const runId = await begin();
+        expect(await owner.pause(runId)).toBe("running");
+        const requested = (await readRun(runId)).pause_requested_at;
+        expect(requested).toEqual(expect.any(Date));
+        // Repeated requests keep the first.
+        expect(await owner.pause(runId)).toBe("running");
+        expect((await readRun(runId)).pause_requested_at).toEqual(requested);
+
+        expect(
+            await owner.append(runId, pausedEvent(runId, 3, "manual")),
+        ).toBe("paused");
+        expect(await readRun(runId)).toMatchObject({
+            status: "paused",
+            pause_reason: "manual",
+            pause_count: 1,
+            pause_requested_at: null,
+            waiting_node_id: null,
+            lease_token: null,
+            paused_at: expect.any(Date),
+        });
+    });
+
+    it("refuses a pause nobody asked for", async () => {
+        const runId = await begin();
+        expect(
+            await outcome(owner.append(runId, pausedEvent(runId, 3, "manual"))),
+        ).toBe(OUT_OF_SEQUENCE);
+    });
+
+    it("resumes from a manual pause by a claim", async () => {
+        const runId = await begin();
+        await owner.pause(runId);
+        await owner.append(runId, pausedEvent(runId, 3, "manual"));
+
+        // A manual pause needs no decision: the claim continues it.
+        expect(await owner.claim(runId)).toMatchObject({
+            outcome: "claimed",
+            mode: "paused",
+            last_event_seq: 3,
+        });
+        expect(
+            await outcome(owner.append(runId, resumedEvent(runId, 4, "interrupted"))),
+        ).toBe(OUT_OF_SEQUENCE);
+        expect(await owner.append(runId, resumedEvent(runId, 4, "paused"))).toBe(
+            "running",
+        );
+        expect(await readRun(runId)).toMatchObject({
+            status: "running",
+            pause_reason: null,
+            paused_at: null,
+        });
+    });
+
+    it("answers a request for a run that is paused or has ended with its status", async () => {
+        const runId = await begin();
+        await owner.pause(runId);
+        await owner.append(runId, pausedEvent(runId, 3, "manual"));
+        const paused = await readRun(runId);
+        expect(await owner.pause(runId)).toBe("paused");
+        expect(await readRun(runId)).toEqual(paused);
+
+        const ended = await startRun();
+        await owner.append(ended, started(ended));
+        await owner.append(ended, succeeded(ended, 2));
+        expect(await owner.pause(ended)).toBe("succeeded");
+        expect((await readRun(ended)).pause_requested_at).toBeNull();
+    });
+
+    it("lets a requested cancellation win over a pause", async () => {
+        const runId = await begin();
+        await owner.cancel(runId);
+        expect(await owner.pause(runId)).toBe("running");
+        expect((await readRun(runId)).pause_requested_at).toBeNull();
+    });
+
+    it("allows ten pauses and refuses the eleventh request", async () => {
+        const runId = await begin();
+        let seq = 3;
+        for (let pause = 1; pause <= 10; pause++) {
+            await owner.pause(runId);
+            await owner.append(runId, pausedEvent(runId, seq++, "manual"));
+            await owner.claim(runId);
+            await owner.append(runId, resumedEvent(runId, seq++, "paused"));
+            expect((await readRun(runId)).pause_count).toBe(pause);
+        }
+        expect(await outcome(owner.pause(runId))).toBe(BUDGET_EXHAUSTED);
+        expect((await readRun(runId)).pause_requested_at).toBeNull();
+    });
+
+    it("refuses a pause past the budget even if the request was forced", async () => {
+        const runId = await begin();
+        await db.query(
+            `update public.workflow_runs
+             set pause_count = 10, pause_requested_at = now() where id = $1`,
+            [runId],
+        );
+        expect(
+            await outcome(owner.append(runId, pausedEvent(runId, 3, "manual"))),
+        ).toBe(BUDGET_EXHAUSTED);
+    });
+
+    it("is limited to the owner", async () => {
+        const runId = await begin();
+        expect(await outcome(other.pause(runId))).toBe(NOT_FOUND);
+        expect(await outcome(owner.pause(crypto.randomUUID()))).toBe(NOT_FOUND);
+    });
+});
+
+describe("cancelling paused runs and runs nobody executes", () => {
+    it("cancels a run paused for an approval at once, with no event", async () => {
+        const runId = await pausedForApproval();
+        const events = await readEvents(runId);
+        expect(await owner.cancel(runId)).toBe("cancelled");
+        expect(await readRun(runId)).toMatchObject({
+            status: "cancelled",
+            error_code: "RUN_CANCELLED",
+            completed_at: expect.any(Date),
+            cancel_requested_at: expect.any(Date),
+            waiting_node_id: null,
+            approval_decision: null,
+            pause_reason: null,
+            paused_at: null,
+            lease_token: null,
+        });
+        expect(await readEvents(runId)).toEqual(events);
+        expect(await owner.cancel(runId)).toBe("cancelled");
+        expect(await outcome(owner.claim(runId))).toBe(NOT_READY);
+        expect(await outcome(owner.decide(runId, "a", "approved"))).toBe(
+            NO_APPROVAL,
+        );
+    });
+
+    it("cancels a manually paused run at once", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.pause(runId);
+        await owner.append(runId, pausedEvent(runId, 2, "manual"));
+        expect(await owner.cancel(runId)).toBe("cancelled");
+        expect((await readRun(runId)).pause_count).toBe(1);
+    });
+
+    it("cancels a decided approval that was never resumed", async () => {
+        const runId = await pausedForApproval();
+        await owner.decide(runId, "a", "approved");
+        expect(await owner.cancel(runId)).toBe("cancelled");
+        expect(await readRun(runId)).toMatchObject({
+            approval_decision: null,
+            waiting_node_id: null,
+        });
+    });
+
+    it("only records the request while a live lease holds the run", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        expect(await owner.cancel(runId)).toBe("running");
+        expect(await readRun(runId)).toMatchObject({
+            status: "running",
+            cancel_requested_at: expect.any(Date),
+            lease_token: expect.any(String),
+        });
+    });
+
+    it("cancels a running run whose lease has expired", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await expireLease(runId);
+        expect(await owner.cancel(runId)).toBe("cancelled");
+        expect(await readRun(runId)).toMatchObject({
+            status: "cancelled",
+            lease_token: null,
+            lease_expires_at: null,
+        });
+    });
+
+    it("cancels a run that has been created and never claimed", async () => {
+        const { run_id } = await owner.start(await newWorkflow());
+        expect(await owner.cancel(run_id)).toBe("cancelled");
+    });
+
+    it("leaves the tokens of a cancelled run unusable", async () => {
+        const runId = await startRun();
+        const token = await owner.lease(runId);
+        await owner.append(runId, started(runId), token);
+        await expireLease(runId);
+        await owner.cancel(runId);
+        expect(await outcome(owner.append(runId, nodeStarted(runId, 2), token))).toBe(
+            NOT_READY,
+        );
+        expect(await outcome(owner.renew(runId, token))).toBe(NOT_READY);
+    });
+});
+
+describe("the event limit with pauses, approvals and recoveries", () => {
+    it("holds a 200-node run with 5 approvals, 10 pauses and 3 recoveries in 448 events", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        let seq = 2;
+        const at = (id: string) => ({ nodeId: id });
+        const approvalNodes = new Set([20, 40, 60, 80, 100].map((i) => `n${i}`));
+        const pauseBefore = new Set(
+            Array.from({ length: 10 }, (_, i) => `n${10 + i * 15}`),
+        );
+        const recoverAt = new Set(["n5", "n55", "n155"]);
+        let recoveries = 0;
+
+        for (let i = 0; i < 200; i++) {
+            const id = `n${i}`;
+            if (pauseBefore.has(id)) {
+                await owner.pause(runId);
+                await owner.append(runId, pausedEvent(runId, seq++, "manual"));
+                await owner.claim(runId);
+                await owner.append(runId, resumedEvent(runId, seq++, "paused"));
+            }
+            const start = () =>
+                owner.append(
+                    runId,
+                    makeEvent(runId, seq++, "node.started", { input: "x" }, at(id)),
+                );
+            await start();
+            if (recoverAt.has(id)) {
+                await expireLease(runId);
+                expect((await owner.claim(runId)).mode).toBe("interrupted");
+                await owner.append(
+                    runId,
+                    resumedEvent(runId, seq++, "interrupted"),
+                );
+                await start();
+                recoveries++;
+            }
+            if (approvalNodes.has(id)) {
+                await owner.append(runId, waitingEvent(runId, seq++, id));
+                await owner.append(runId, pausedEvent(runId, seq++));
+                await owner.decide(runId, id, "approved");
+                seq++;
+                await owner.claim(runId);
+                await owner.append(runId, resumedEvent(runId, seq++));
+            }
+            await owner.append(
+                runId,
+                makeEvent(runId, seq++, "node.completed", { output: "x" }, at(id)),
+            );
+        }
+        expect(recoveries).toBe(3);
+        expect(seq).toBe(448);
+        expect(await owner.append(runId, succeeded(runId, seq))).toBe("succeeded");
+        expect(await readRun(runId)).toMatchObject({
+            last_seq: 448,
+            wait_count: 5,
+            pause_count: 10,
+            recovery_count: 3,
+            lease_token: null,
+        });
+        expect(await readEvents(runId)).toHaveLength(448);
+    });
+});
+
+describe("byte reservations for what a run owes", () => {
+    const sizeOf = async (event: unknown) =>
+        (
+            await db.query<{ n: number }>(
+                "select octet_length($1::text::jsonb::text) as n",
+                [JSON.stringify(event)],
+            )
+        ).rows[0].n;
+    const MAX = 25165824;
+    const APPROVAL_RESERVE = 97440;
+    const APPROVAL_COMPLETION_MAX = 96553;
+
+    // The most the run may hold before `event` for it to be accepted: the
+    // total after it, the reservation and what it leaves for the others.
+    const atBoundary = async (
+        runId: string,
+        event: unknown,
+        leaves: number,
+    ) => {
+        const size = await sizeOf(event);
+        return MAX - size - TERMINAL_RESERVE - leaves;
+    };
+
+    it("lets node.waiting in only if the whole approval will still fit", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, nodeStarted(runId, 2));
+        const event = waitingEvent(runId, 3);
+        const limit = await atBoundary(
+            runId,
+            event,
+            RESUME_SLACK + APPROVAL_RESERVE,
+        );
+
+        await setTotal(runId, limit + 1);
+        expect(await outcome(owner.append(runId, event))).toBe(LIMIT_EXCEEDED);
+        await setTotal(runId, limit);
+        expect(await owner.append(runId, event)).toBe("running");
+    });
+
+    it("lets a manual pause in only if the resume will still fit", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.pause(runId);
+        const event = pausedEvent(runId, 2, "manual");
+        const limit = await atBoundary(runId, event, RESUME_SLACK + RESUMED_MAX);
+
+        await setTotal(runId, limit + 1);
+        expect(await outcome(owner.append(runId, event))).toBe(LIMIT_EXCEEDED);
+        await setTotal(runId, limit);
+        expect(await owner.append(runId, event)).toBe("paused");
+    });
+
+    it("leaves a copy of node.started for each recovery that is left", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        const event = nodeStarted(runId, 2, "y".repeat(1000));
+        const size = await sizeOf(event);
+        const limit = await atBoundary(runId, event, RESUME_SLACK + 3 * size);
+
+        await setTotal(runId, limit + 1);
+        expect(await outcome(owner.append(runId, event))).toBe(LIMIT_EXCEEDED);
+        await setTotal(runId, limit);
+        expect(await owner.append(runId, event)).toBe("running");
+    });
+
+    it("leaves less for a run that has used its recoveries", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await db.query(
+            "update public.workflow_runs set recovery_count = 3 where id = $1",
+            [runId],
+        );
+        const event = nodeStarted(runId, 2);
+        const limit = await atBoundary(runId, event, 0);
+        await setTotal(runId, limit + 1);
+        expect(await outcome(owner.append(runId, event))).toBe(LIMIT_EXCEEDED);
+        await setTotal(runId, limit);
+        expect(await owner.append(runId, event)).toBe("running");
+    });
+
+    it("keeps room for recoveries at every ordinary event", async () => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        const event = makeEvent(runId, 2, "node.completed", { output: "x" }, { nodeId: "a" });
+        const limit = await atBoundary(runId, event, RESUME_SLACK);
+        await setTotal(runId, limit + 1);
+        expect(await outcome(owner.append(runId, event))).toBe(LIMIT_EXCEEDED);
+        await setTotal(runId, limit);
+        expect(await owner.append(runId, event)).toBe("running");
+    });
+
+    it("refuses an approval that completes with more than was reserved", async () => {
+        const runId = await pausedForApproval();
+        await owner.decide(runId, "a", "approved");
+        await owner.claim(runId);
+        await owner.append(runId, resumedEvent(runId, 6));
+
+        const empty = completedEvent(runId, 7, "");
+        const room = APPROVAL_COMPLETION_MAX - (await sizeOf(empty));
+        const tooBig = completedEvent(runId, 7, "y".repeat(room + 1));
+        expect(await sizeOf(tooBig)).toBe(APPROVAL_COMPLETION_MAX + 1);
+        expect(await outcome(owner.append(runId, tooBig))).toBe(LIMIT_EXCEEDED);
+        const fits = completedEvent(runId, 7, "y".repeat(room));
+        expect(await owner.append(runId, fits)).toBe("running");
+    });
+
+    it("sizes its reservations from the largest events", async () => {
+        const id = "00000000-0000-4000-8000-000000000001";
+        const wide = "\u0001".repeat(64);
+        const wideText = "\u0001".repeat(16000);
+        const nodeId = { nodeId: wide };
+        const sizes = {
+            resumed: await sizeOf(resumedEvent(id, 448, "interrupted")),
+            paused: await sizeOf(pausedEvent(id, 448, "approval")),
+            decided: await sizeOf(
+                makeEvent(id, 448, "approval.decided", { decision: "approved" }, nodeId),
+            ),
+            completed: await sizeOf(
+                makeEvent(id, 448, "node.completed", { output: wideText }, nodeId),
+            ),
+        };
+        expect(sizes.resumed).toBe(RESUMED_MAX);
+        expect(sizes.paused).toBe(159);
+        expect(sizes.decided).toBe(565);
+        expect(sizes.completed).toBe(APPROVAL_COMPLETION_MAX);
+        expect(
+            sizes.paused + sizes.decided + sizes.resumed + sizes.completed,
+        ).toBe(APPROVAL_RESERVE);
+    });
+
+    it("states the reservation constants where they are used", () => {
+        const newer = readMigration("20270103000000_workflow_run_pause_resume.sql");
+        for (const [name, value] of [
+            ["waiting_max", "539"],
+            ["paused_max", "159"],
+        ]) {
+            expect(newer).toContain(`${name} constant integer := ${value};`);
+        }
+        // request_workflow_run_pause repeats the limits of the store.
+        const request = newer.slice(
+            newer.indexOf("function public.request_workflow_run_pause"),
+            newer.indexOf("function public.decide_workflow_run_approval"),
+        );
+        for (const name of ["max_bytes", "terminal_reserve", "resumed_max"]) {
+            const pattern = new RegExp(`${name} constant integer := (\\d+);`);
+            expect(pattern.exec(request)?.[1]).toBeDefined();
+            expect(pattern.exec(request)?.[1]).toBe(pattern.exec(newer)?.[1]);
+        }
+    });
+
+    it("keeps the terminal reservation and the skipped-node size", () => {
+        const older = readMigration("20270101000000_workflow_runs.sql");
+        const newer = readMigration("20270103000000_workflow_run_pause_resume.sql");
+        for (const name of ["terminal_reserve", "skipped_max"]) {
+            const pattern = new RegExp(`${name} constant integer := (\\d+);`);
+            expect(pattern.exec(newer)?.[1]).toBe(pattern.exec(older)?.[1]);
+        }
+    });
+});
+
+describe("how many runs are active", () => {
+    it("counts paused runs against the limit of three", async () => {
+        const api = runsApi(OWNER);
+        const runs: string[] = [];
+        for (let i = 0; i < 3; i++) {
+            const { run_id } = await api.start(await newWorkflow());
+            runs.push(run_id);
+        }
+        // Pause one: it is still active, so nothing is freed.
+        await api.claim(runs[0]);
+        await api.append(runs[0], started(runs[0]));
+        await api.pause(runs[0]);
+        await api.append(runs[0], pausedEvent(runs[0], 2, "manual"));
+        expect(await outcome(api.start(await newWorkflow()))).toBe(TOO_MANY_RUNS);
+
+        // Ending one frees a slot, and resuming does not need one.
+        await api.cancel(runs[1]);
+        const fourth = await api.start(await newWorkflow());
+        expect(fourth.created).toBe(true);
+        expect((await api.claim(runs[0])).mode).toBe("paused");
+    });
+
+    it("allows one active run per workflow, paused or not", async () => {
+        const workflow = await newWorkflow();
+        const run = await owner.start(workflow);
+        expect(await outcome(owner.start(workflow))).toBe(UNIQUE_VIOLATION);
+        await owner.claim(run.run_id);
+        await owner.append(run.run_id, started(run.run_id));
+        await owner.pause(run.run_id);
+        await owner.append(run.run_id, pausedEvent(run.run_id, 2, "manual"));
+        expect(await outcome(owner.start(workflow))).toBe(UNIQUE_VIOLATION);
+        await owner.cancel(run.run_id);
+        expect((await owner.start(workflow)).created).toBe(true);
+    });
+});
+
+describe("workflows with runs that have not ended", () => {
+    const deleteWorkflow = (workflowId: string) =>
+        as(OWNER, () =>
+            db.query("delete from public.workflows where id = $1", [workflowId]),
+        );
+
+    it("cannot be deleted while a run is running or paused", async () => {
+        const workflowId = await newWorkflow();
+        const { run_id } = await owner.start(workflowId);
+        expect(await outcome(deleteWorkflow(workflowId))).toBe(DELETE_BLOCKED);
+
+        await owner.claim(run_id);
+        await owner.append(run_id, started(run_id));
+        await owner.pause(run_id);
+        await owner.append(run_id, pausedEvent(run_id, 2, "manual"));
+        expect(await outcome(deleteWorkflow(workflowId))).toBe(DELETE_BLOCKED);
+
+        await owner.cancel(run_id);
+        expect(await outcome(deleteWorkflow(workflowId))).toBe("ok");
+        expect(await readRun(run_id)).toMatchObject({
+            status: "cancelled",
+            workflow_id: null,
+        });
+    });
+
+    it("cannot be deleted by the table owner either", async () => {
+        const workflowId = await newWorkflow();
+        await owner.start(workflowId);
+        expect(
+            await outcome(
+                db.query("delete from public.workflows where id = $1", [workflowId]),
+            ),
+        ).toBe(DELETE_BLOCKED);
+    });
+
+    it("does not block deleting a user with runs that have not ended", async () => {
+        const user = crypto.randomUUID();
+        await db.query("insert into auth.users (id) values ($1)", [user]);
+        const workflowId = (await insert(user, engine.linear)).rows[0].id;
+        const api = runsApi(user);
+        const { run_id } = await api.start(workflowId);
+        await api.claim(run_id);
+        await api.append(run_id, started(run_id));
+        await api.pause(run_id);
+        await api.append(run_id, pausedEvent(run_id, 2, "manual"));
+        await db.query("delete from auth.users where id = $1", [user]);
+        expect(await readRun(run_id)).toBeUndefined();
+    });
+});
+
+describe("permissions on the pause and approval columns", () => {
+    const readColumns = (columns: string) =>
+        as(OWNER, () =>
+            db.query(`select ${columns} from public.workflow_runs limit 1`),
+        );
+
+    it.each(["lease_token", "lease_claim_key", "*"])(
+        "hides %s from signed-in users",
+        async (column) => {
+            await startRun();
+            expect(await outcome(readColumns(column))).toBe(DENIED);
+        },
+    );
+
+    it("lets them read the rest of the run", async () => {
+        await startRun();
+        const columns = [
+            "id", "status", "pause_reason", "waiting_node_id",
+            "approval_decision", "pause_requested_at", "pause_count",
+            "recovery_count", "wait_count", "resume_reason",
+            "lease_expires_at", "paused_at", "last_seq", "event_bytes",
+        ];
+        expect(await outcome(readColumns(columns.join(", ")))).toBe("ok");
+    });
+
+    it("never shows a token to the user the run belongs to, through the events", async () => {
+        const runId = await pausedForApproval();
+        const text = JSON.stringify(await readEvents(runId));
+        const token = (await readRun(runId)).lease_token;
+        expect(token).toBeNull();
+        expect(text).not.toMatch(/lease/);
+    });
+
+    it("answers each function for another user as not found, and changes nothing", async () => {
+        const runId = await pausedForApproval();
+        const before = await readRun(runId);
+        const events = await readEvents(runId);
+        for (const call of [
+            () => other.claim(runId),
+            () => other.pause(runId),
+            () => other.decide(runId, "a", "approved"),
+            () => other.renew(runId, crypto.randomUUID()),
+            () => other.cancel(runId),
+            () => other.interrupt(runId),
+            () => other.append(runId, resumedEvent(runId, 5), crypto.randomUUID()),
+        ]) {
+            expect(await outcome(call())).toBe(NOT_FOUND);
+        }
+        expect(await readRun(runId)).toEqual(before);
+        expect(await readEvents(runId)).toEqual(events);
+    });
+});
+
+describe("what an ended run keeps of the active state", () => {
+    const endings: [string, () => Promise<string>][] = [
+        ["succeeded", async () => {
+            const r = await startRun();
+            await owner.append(r, started(r));
+            await owner.append(r, succeeded(r, 2));
+            return r;
+        }],
+        ["failed", async () => {
+            const r = await startRun();
+            await owner.append(r, started(r));
+            await owner.append(r, failed(r, 2, "NODE_FAILED"));
+            return r;
+        }],
+        ["cancelled while paused", async () => {
+            const r = await pausedForApproval();
+            await owner.cancel(r);
+            return r;
+        }],
+        ["failed after an approval", async () => {
+            const r = await pausedForApproval();
+            await owner.decide(r, "a", "rejected");
+            await owner.claim(r);
+            await owner.append(r, resumedEvent(r, 6));
+            await owner.append(
+                r,
+                makeEvent(
+                    r,
+                    7,
+                    "node.failed",
+                    { error: { code: "APPROVAL_REJECTED", message: "Rejected" } },
+                    { nodeId: "a" },
+                ),
+            );
+            await owner.append(r, failed(r, 8, "APPROVAL_REJECTED", "Rejected"));
+            return r;
+        }],
+    ];
+
+    it.each(endings)("holds nothing of a run that %s", async (_name, end) => {
+        const runId = await end();
+        expect(await readRun(runId)).toMatchObject({
+            lease_token: null,
+            lease_expires_at: null,
+            lease_claim_key: null,
+            pause_reason: null,
+            waiting_node_id: null,
+            approval_decision: null,
+            pause_requested_at: null,
+            resume_reason: null,
+            paused_at: null,
+        });
+    });
+
+    it.each<[string, string]>([
+        ["a terminal run with a lease", "lease_token = gen_random_uuid(), lease_expires_at = now()"],
+        ["a terminal run waiting at a node", "waiting_node_id = 'a'"],
+        ["a terminal run with a pause reason", "pause_reason = 'manual'"],
+        ["a terminal run with a decision", "waiting_node_id = 'a', approval_decision = 'approved'"],
+    ])("rejects %s", async (_name, set) => {
+        const runId = await startRun();
+        await owner.append(runId, started(runId));
+        await owner.append(runId, succeeded(runId, 2));
+        expect(
+            await outcome(
+                db.query(`update public.workflow_runs set ${set} where id = $1`, [
+                    runId,
+                ]),
+            ),
+        ).toBe(CHECK_VIOLATION);
+    });
+
+    it.each<[string, string]>([
+        ["a paused run with a lease", "status = 'paused', pause_reason = 'manual', paused_at = now(), lease_token = gen_random_uuid(), lease_expires_at = now()"],
+        ["a paused run with no reason", "status = 'paused', paused_at = now(), lease_token = null, lease_expires_at = null"],
+        ["an approval pause without a node", "status = 'paused', pause_reason = 'approval', paused_at = now(), lease_token = null, lease_expires_at = null"],
+        ["a manual pause at a node", "status = 'paused', pause_reason = 'manual', waiting_node_id = 'a', paused_at = now(), lease_token = null, lease_expires_at = null"],
+        ["a decision with no node", "approval_decision = 'approved'"],
+        ["a token without an expiry", "lease_token = gen_random_uuid(), lease_expires_at = null"],
+        ["a claim key without a token", "lease_claim_key = gen_random_uuid(), lease_token = null, lease_expires_at = null"],
+        ["a resume reason without a lease", "resume_reason = 'paused', lease_token = null, lease_expires_at = null"],
+        ["too many pauses", "pause_count = 11"],
+        ["too many recoveries", "recovery_count = 4"],
+        ["too many approvals", "wait_count = 6"],
+        ["an unknown pause reason", "pause_reason = 'later'"],
+        ["an unknown decision", "waiting_node_id = 'a', approval_decision = 'maybe'"],
+    ])("rejects %s", async (_name, set) => {
+        const runId = await startRun();
+        expect(
+            await outcome(
+                db.query(`update public.workflow_runs set ${set} where id = $1`, [
+                    runId,
+                ]),
+            ),
+        ).toBe(CHECK_VIOLATION);
+    });
+});
+
+describe("reservations that a run's own transitions depend on", () => {
+    const MAX = 25165824;
+    const WAITING_MAX = 539;
+    const PAUSED_MAX = 159;
+    const APPROVAL_RESERVE = 97440;
+    const sizeOf = async (event: unknown) =>
+        (
+            await db.query<{ n: number }>(
+                "select octet_length($1::text::jsonb::text) as n",
+                [JSON.stringify(event)],
+            )
+        ).rows[0].n;
+    const nodeStart = (runId: string, seq: number, nodeId: string) =>
+        makeEvent(runId, seq, "node.started", { input: "x" }, { nodeId });
+
+    /** A run of the workflow with an approval node ok, after run.started. */
+    const approvingRun = async () => {
+        const runId = await startRun(await newWorkflow(engine.approving));
+        await owner.append(runId, started(runId));
+        return runId;
+    };
+
+    /** The most a run may hold before the start of an approval node. */
+    const approvalStartLimit = (size: number, recoveriesUsed: number) =>
+        MAX -
+        size -
+        TERMINAL_RESERVE -
+        (3 - recoveriesUsed) * RESUMED_MAX -
+        (3 - recoveriesUsed) * size -
+        WAITING_MAX -
+        APPROVAL_RESERVE;
+
+    describe("starting an approval node (M1)", () => {
+        it.each([0, 3])(
+            "refuses the start that would leave no room to wait, with %i recoveries used",
+            async (used) => {
+                const runId = await approvingRun();
+                await db.query(
+                    "update public.workflow_runs set recovery_count = $2 where id = $1",
+                    [runId, used],
+                );
+                const event = nodeStart(runId, 2, "ok");
+                const limit = approvalStartLimit(await sizeOf(event), used);
+
+                await setTotal(runId, limit + 1);
+                expect(await outcome(owner.append(runId, event))).toBe(
+                    LIMIT_EXCEEDED,
+                );
+                expect((await readRun(runId)).last_seq).toBe(1);
+                await setTotal(runId, limit);
+                expect(await owner.append(runId, event)).toBe("running");
+            },
+        );
+
+        it("lets the approval that was let in wait, pause, be decided and complete", async () => {
+            const runId = await approvingRun();
+            const event = nodeStart(runId, 2, "ok");
+            await setTotal(runId, approvalStartLimit(await sizeOf(event), 0));
+            await owner.append(runId, event);
+            expect(await owner.append(runId, waitingEvent(runId, 3, "ok"))).toBe(
+                "running",
+            );
+            expect(await owner.append(runId, pausedEvent(runId, 4))).toBe("paused");
+            expect(await owner.decide(runId, "ok", "approved")).toBe("approved");
+            await owner.claim(runId);
+            await owner.append(runId, resumedEvent(runId, 6));
+            expect(
+                await owner.append(
+                    runId,
+                    makeEvent(
+                        runId,
+                        7,
+                        "node.completed",
+                        { output: "x" },
+                        { nodeId: "ok" },
+                    ),
+                ),
+            ).toBe("running");
+        });
+
+        it("is what makes the wait fit: a start the old rule let in is followed by a refused wait", async () => {
+            // The most a node that is not an approval may start at. Before
+            // the correction this was also the limit for an approval node,
+            // whose wait then could not be written.
+            const event = nodeStart(crypto.randomUUID(), 2, "ai");
+            const oldLimit =
+                approvalStartLimit(await sizeOf(event), 0) +
+                WAITING_MAX +
+                APPROVAL_RESERVE;
+
+            const plain = await approvingRun();
+            await setTotal(plain, oldLimit);
+            expect(await owner.append(plain, nodeStart(plain, 2, "ai"))).toBe(
+                "running",
+            );
+            expect(
+                await outcome(owner.append(plain, waitingEvent(plain, 3, "ai"))),
+            ).toBe(LIMIT_EXCEEDED);
+
+            // The approval node is refused at that total, before it starts.
+            const approval = await approvingRun();
+            await setTotal(approval, oldLimit);
+            expect(
+                await outcome(
+                    owner.append(approval, nodeStart(approval, 2, "ok")),
+                ),
+            ).toBe(LIMIT_EXCEEDED);
+        });
+    });
+
+    describe("recovering a failed run (L1)", () => {
+        const failure = (runId: string, seq: number) =>
+            makeEvent(
+                runId,
+                seq,
+                "node.failed",
+                { error: { code: "X", message: "m" } },
+                { nodeId: "a" },
+            );
+        const skips = WORKFLOW_MAX_NODES - 1;
+        const room = (size: number) =>
+            size + skips * SKIPPED_MAX + RESUME_SLACK;
+
+        it("records run.resumed after node.failed used the reservation, then ends the run", async () => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            const size = await sizeOf(failure(runId, 2));
+            await setTotal(runId, MAX - size - room(size));
+            expect(await owner.append(runId, failure(runId, 2))).toBe("running");
+            // The total is now inside the terminal reservation, where no
+            // ordinary event is let in.
+            expect((await readRun(runId)).event_bytes).toBeGreaterThan(
+                MAX - TERMINAL_RESERVE,
+            );
+
+            for (let recovery = 1; recovery <= 3; recovery += 1) {
+                await expireLease(runId);
+                expect((await owner.claim(runId)).mode).toBe("interrupted");
+                expect(
+                    await owner.append(
+                        runId,
+                        resumedEvent(runId, 2 + recovery, "interrupted"),
+                    ),
+                ).toBe("running");
+            }
+            // An event that is not part of the failure gets no such room.
+            expect(
+                await outcome(owner.append(runId, nodeStart(runId, 6, "b"))),
+            ).toBe(LIMIT_EXCEEDED);
+
+            for (let i = 0; i < skips; i += 1) {
+                await owner.append(
+                    runId,
+                    makeEvent(
+                        runId,
+                        6 + i,
+                        "node.skipped",
+                        { reason: "run_failed" },
+                        { nodeId: "\u0001".repeat(WORKFLOW_ID_MAX_LENGTH) },
+                    ),
+                );
+            }
+            const end = makeEvent(runId, 6 + skips, "run.failed", {
+                nodeId: "a",
+                error: { code: "X", message: "m" },
+            });
+            expect(await owner.append(runId, end)).toBe("failed");
+            expect((await readRun(runId)).event_bytes).toBeLessThanOrEqual(MAX);
+        });
+
+        it("gives run.resumed no such room in a run that has not failed", async () => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            await setTotal(runId, MAX - TERMINAL_RESERVE - 1);
+            await expireLease(runId);
+            await owner.claim(runId);
+            expect(
+                await outcome(
+                    owner.append(runId, resumedEvent(runId, 2, "interrupted")),
+                ),
+            ).toBe(LIMIT_EXCEEDED);
+        });
+
+        it("refuses a node.failed that would leave too little for the recoveries", async () => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            const size = await sizeOf(failure(runId, 2));
+            await setTotal(runId, MAX - size - room(size) + 1);
+            expect(await outcome(owner.append(runId, failure(runId, 2)))).toBe(
+                LIMIT_EXCEEDED,
+            );
+        });
+    });
+
+    describe("requesting a manual pause (L2)", () => {
+        const begin = async () => {
+            const runId = await startRun();
+            await owner.append(runId, started(runId));
+            await owner.append(runId, nodeStarted(runId, 2));
+            return runId;
+        };
+        // The most the run may hold for a request: the pause, the resume and
+        // the reservations that every event leaves.
+        const roomLimit =
+            MAX - PAUSED_MAX - RESUMED_MAX - TERMINAL_RESERVE - RESUME_SLACK;
+
+        it("refuses a request with no room for the pause, and sets no flag", async () => {
+            const runId = await begin();
+            await setTotal(runId, roomLimit + 1);
+            expect(await outcome(owner.pause(runId))).toBe(LIMIT_EXCEEDED);
+            expect(await readRun(runId)).toMatchObject({
+                status: "running",
+                pause_requested_at: null,
+                pause_count: 0,
+                event_bytes: roomLimit + 1,
+            });
+        });
+
+        it("accepts a request with just enough room, and then the pause and resume fit", async () => {
+            const runId = await begin();
+            await setTotal(runId, roomLimit);
+            expect(await owner.pause(runId)).toBe("running");
+            expect((await readRun(runId)).pause_requested_at).toEqual(
+                expect.any(Date),
+            );
+            expect(
+                await owner.append(runId, pausedEvent(runId, 3, "manual")),
+            ).toBe("paused");
+            await owner.claim(runId);
+            expect(
+                await owner.append(runId, resumedEvent(runId, 4, "paused")),
+            ).toBe("running");
+        });
+
+        it("keeps that room free while the request waits for the engine", async () => {
+            const done = completedEvent(crypto.randomUUID(), 3);
+            expect(await sizeOf(done)).toBeLessThan(PAUSED_MAX + RESUMED_MAX);
+
+            // Without a request the same event fits at this total.
+            const free = await begin();
+            await setTotal(free, roomLimit);
+            expect(await owner.append(free, completedEvent(free, 3))).toBe(
+                "running",
+            );
+
+            // With one, it may not use what the pause and resume need.
+            const runId = await begin();
+            await setTotal(runId, roomLimit);
+            await owner.pause(runId);
+            expect(
+                await outcome(owner.append(runId, completedEvent(runId, 3))),
+            ).toBe(LIMIT_EXCEEDED);
+        });
+
+        it("still accepts an ordinary request", async () => {
+            const runId = await begin();
+            expect(await owner.pause(runId)).toBe("running");
+            expect((await readRun(runId)).pause_requested_at).toEqual(
+                expect.any(Date),
+            );
+        });
     });
 });

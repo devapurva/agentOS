@@ -22,8 +22,52 @@ export const RUN_INPUT_MAX_LENGTH = 16_000;
 
 export type { WorkflowEvent, WorkflowRun, WorkflowRunStatus };
 
+/** A run that has ended. A paused run has not: it can be resumed. */
 export const isTerminalStatus = (status: WorkflowRunStatus) =>
-    status !== "running";
+    status !== "running" && status !== "paused";
+
+/**
+ * What a person can do with the run, and so what is shown. Every state is the
+ * database's: the run's stored status and the pause and approval columns.
+ * - running: an executor has it. pauseRequested: a pause is asked for and
+ *   will be carried out at the next node boundary.
+ * - paused: stopped on request. It continues when the user resumes it.
+ * - awaiting_approval: paused with an approval that has no decision.
+ * - approval_decided: paused with a decision that the run has yet to apply;
+ *   resuming applies it.
+ */
+export type RunStage =
+    | { kind: "running"; pauseRequested: boolean }
+    | { kind: "paused" }
+    | { kind: "awaiting_approval"; nodeId: string }
+    | { kind: "approval_decided"; nodeId: string; decision: "approved" | "rejected" }
+    | { kind: "ended" };
+
+export function getRunStage(
+    run: Pick<
+        WorkflowRun,
+        | "status"
+        | "pauseReason"
+        | "waitingNodeId"
+        | "approvalDecision"
+        | "pauseRequestedAt"
+    >,
+): RunStage {
+    if (run.status === "running") {
+        return { kind: "running", pauseRequested: run.pauseRequestedAt !== null };
+    }
+    if (run.status !== "paused") return { kind: "ended" };
+    if (run.pauseReason === "approval" && run.waitingNodeId !== null) {
+        return run.approvalDecision === null
+            ? { kind: "awaiting_approval", nodeId: run.waitingNodeId }
+            : {
+                  kind: "approval_decided",
+                  nodeId: run.waitingNodeId,
+                  decision: run.approvalDecision,
+              };
+    }
+    return { kind: "paused" };
+}
 
 /** The rules of the engine's checkRunInput, as a message for the user. */
 export function validateRunInput(input: string): string | null {
@@ -68,6 +112,17 @@ const problemMessages: Record<string, string> = {
         "This workflow already has a run in progress. Wait for it to finish, or stop it first.",
     RATE_LIMITED:
         "You have started too many workflows recently. Wait a few minutes and try again.",
+    TOO_MANY_APPROVALS:
+        "This workflow has more human approval nodes than a single run supports. Remove some and save it.",
+    RUN_BEING_EXECUTED:
+        "The run is still being worked on. Try again in a moment.",
+    RUN_ENDED: "The run has already ended.",
+    RUN_BUDGET_EXHAUSTED:
+        "The run has used all the pauses or recoveries it is allowed.",
+    RUN_LIMIT_EXCEEDED: "The run has too much recorded data to do that.",
+    APPROVAL_NOT_WAITING: "No approval is waiting at that step any more.",
+    APPROVAL_ALREADY_DECIDED:
+        "That approval was already decided differently, and a decision can't be changed.",
     TOO_MANY_RUNS:
         "You have too many workflows running. Wait for one to finish and try again.",
     WORKFLOW_NOT_FOUND: "This workflow is no longer available.",

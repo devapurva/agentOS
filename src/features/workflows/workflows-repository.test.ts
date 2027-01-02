@@ -208,3 +208,37 @@ it("hides database errors and logs only their code", async () => {
         "Workflow list failed (code: 42P01).",
     );
 });
+
+describe("deleting a workflow that has a run that has not ended", () => {
+    const refused = {
+        data: null,
+        error: {
+            code: "23503",
+            message: "The workflow has runs that have not ended.",
+        },
+    };
+
+    it("reports has_active_runs, without the database's message or a log line", async () => {
+        const error = await deleteWorkflow(createClient([refused]).client, ID).catch(
+            (reason) => reason,
+        );
+
+        expect(error).toBeInstanceOf(WorkflowRepositoryError);
+        expect(error.kind).toBe("has_active_runs");
+        expect(console.error).not.toHaveBeenCalled();
+    });
+
+    it("leaves any other foreign key violation as a failed query", async () => {
+        const other = {
+            data: null,
+            error: { code: "23503", message: "violates foreign key secret_table" },
+        };
+        const error = await deleteWorkflow(createClient([other]).client, ID).catch(
+            (reason) => reason,
+        );
+
+        expect(error.kind).toBe("query_failed");
+        expect(error.message).not.toContain("secret");
+        expect(console.error).toHaveBeenCalledWith("Workflow delete failed (code: 23503).");
+    });
+});

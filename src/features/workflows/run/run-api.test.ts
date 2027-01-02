@@ -211,3 +211,114 @@ describe("active", () => {
         expect((await apiWith(new TypeError("down")).api.active(WORKFLOW)).kind).toBe("network");
     });
 });
+
+describe("pause, decide and resume", () => {
+    it("posts each to its own route and reads only what the server decided", async () => {
+        const pause = apiWith(
+            json(202, {
+                data: { runId: "r", status: "running", pauseRequested: true },
+                error: null,
+            }),
+        );
+        expect(await pause.api.pause(WORKFLOW, "r")).toMatchObject({
+            kind: "ok",
+            httpStatus: 202,
+            value: { status: "running", pauseRequested: true },
+        });
+        expect((pause.fetchMock.mock.calls[0] as unknown as [string])[0]).toBe(
+            `/api/workflows/${WORKFLOW}/runs/r/pause`,
+        );
+
+        const decide = apiWith(
+            json(200, {
+                data: { runId: "r", nodeId: "ok", decision: "approved" },
+                error: null,
+            }),
+        );
+        expect(await decide.api.decide(WORKFLOW, "r", "ok", "approved")).toMatchObject({
+            value: { nodeId: "ok", decision: "approved" },
+        });
+        const [url, init] = decide.fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+        expect(url).toBe(`/api/workflows/${WORKFLOW}/runs/r/approval`);
+        expect(JSON.parse(init.body as string)).toEqual({
+            nodeId: "ok",
+            decision: "approved",
+        });
+
+        const resume = apiWith(
+            json(200, {
+                data: { runId: "r", status: "paused", approvalPending: true },
+                error: null,
+            }),
+        );
+        expect(await resume.api.resume(WORKFLOW, "r")).toMatchObject({
+            value: { status: "paused", approvalPending: true },
+        });
+        expect((resume.fetchMock.mock.calls[0] as unknown as [string])[0]).toBe(
+            `/api/workflows/${WORKFLOW}/runs/r/resume`,
+        );
+    });
+
+    it("treats a resume that says nothing about a pending approval as not pending", async () => {
+        const { api } = apiWith(
+            json(202, { data: { runId: "r", status: "running", mode: "paused" }, error: null }),
+        );
+        expect(await api.resume(WORKFLOW, "r")).toMatchObject({
+            value: { status: "running", approvalPending: false },
+        });
+    });
+
+    it.each([
+        ["a status it does not know", { status: "later", pauseRequested: true }],
+        ["a missing flag", { status: "running" }],
+    ])("refuses a pause answer with %s", async (_name, data) => {
+        const { api } = apiWith(json(200, { data, error: null }));
+        expect(await api.pause(WORKFLOW, "r")).toMatchObject({
+            kind: "problem",
+            problem: { code: "BAD_RESPONSE" },
+        });
+    });
+
+    it("refuses a decision that is neither approved nor rejected", async () => {
+        const { api } = apiWith(
+            json(200, { data: { nodeId: "ok", decision: "maybe" }, error: null }),
+        );
+        expect(await api.decide(WORKFLOW, "r", "ok", "approved")).toMatchObject({
+            kind: "problem",
+        });
+    });
+
+    it("reports a conflict with its code", async () => {
+        const { api } = apiWith(
+            json(409, {
+                data: null,
+                error: { code: "APPROVAL_ALREADY_DECIDED", message: "server words" },
+            }),
+        );
+        expect(await api.decide(WORKFLOW, "r", "ok", "rejected")).toEqual({
+            kind: "problem",
+            problem: { httpStatus: 409, code: "APPROVAL_ALREADY_DECIDED", issues: [] },
+        });
+    });
+
+    it("reads a run's pause and approval fields, and refuses ones it does not know", async () => {
+        const run = runSummary({
+            status: "paused",
+            pauseReason: "approval",
+            waitingNodeId: "ok",
+        });
+        const good = apiWith(json(200, { data: { run, events: [] }, error: null }));
+        expect(await good.api.get(WORKFLOW, "r", 0)).toMatchObject({
+            kind: "ok",
+            value: { run: { status: "paused", pauseReason: "approval", waitingNodeId: "ok" } },
+        });
+
+        const bad = apiWith(
+            json(200, {
+                data: { run: { ...run, pauseReason: "nap" }, events: [] },
+                error: null,
+            }),
+        );
+        expect(await bad.api.get(WORKFLOW, "r", 0)).toMatchObject({ kind: "problem" });
+    });
+});

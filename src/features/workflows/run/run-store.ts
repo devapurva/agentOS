@@ -10,6 +10,7 @@
  * cancels a run: only an explicit cancel does.
  */
 import { createStore } from "zustand/vanilla";
+import type { ApprovalDecision } from "@/features/workflows/engine/events";
 import {
     buildStartRequest,
     isTerminalStatus,
@@ -48,6 +49,16 @@ export type RunNotice = { tone: "info" | "error"; code: NoticeCode };
 export type NoticeCode =
     | "cancel_requested"
     | "cancel_failed"
+    | "cancelled"
+    | "pause_requested"
+    | "pause_failed"
+    | "pause_not_running"
+    | "decision_failed"
+    | "decision_conflict"
+    | "resumed"
+    | "resume_failed"
+    | "resume_busy"
+    | "approval_pending"
     | "recovered"
     | "recovery_refused"
     | "recovery_failed"
@@ -83,13 +94,29 @@ export type RunState = {
     existing: boolean;
     startFailure: StartFailure | null;
     pollFailure: PollFailure | null;
-    action: "idle" | "cancelling" | "recovering";
+    action:
+        | "idle"
+        | "cancelling"
+        | "recovering"
+        | "pausing"
+        | "deciding"
+        | "resuming";
     cancelRequested: boolean;
     notice: RunNotice | null;
 
     start: (input: string) => Promise<void>;
     cancel: () => Promise<void>;
     recover: () => Promise<void>;
+    /** Asks the running run to pause at its next node boundary. */
+    pause: () => Promise<void>;
+    /**
+     * Decides the approval the run waits at, then continues the run. The
+     * decision is recorded first and is final; if continuing fails, the run
+     * stays paused with its decision, and continueRun tries again.
+     */
+    decide: (nodeId: string, decision: ApprovalDecision) => Promise<void>;
+    /** Continues a paused run, or recovers one whose executor stopped. */
+    continueRun: () => Promise<void>;
     /**
      * Starts or resumes watching: the run held, or the one remembered. It also
      * asks the server for the workflow's running run, which finds one that
@@ -210,7 +237,13 @@ export function createRunStore({
                 apply(result.value.run, result.value.events);
                 set({ loading: false, pollFailure: null });
                 const { run, lastSeq: held } = get();
-                if (run && isTerminalStatus(run.status)) {
+                // A paused run changes only when someone acts on it, and every
+                // action asks for a poll, so polling stops there as it does at
+                // an end. Other tabs' actions are seen by a refresh.
+                if (
+                    run &&
+                    (isTerminalStatus(run.status) || run.status === "paused")
+                ) {
                     // Every event the status accounts for must be here first.
                     if (held < run.lastSeq && catchUpPolls < MAX_CATCH_UP_POLLS) {
                         catchUpPolls += 1;
@@ -295,6 +328,40 @@ export function createRunStore({
             });
             discovery = attempt;
             return attempt;
+        };
+
+        /** Asks the server to continue the run, and shows what it answered. */
+        const continueAfterDecision = async (mine: number) => {
+            const { runId } = get();
+            if (!runId) return;
+            const result = await api.resume(workflowId, runId);
+            if (mine !== generation) return;
+
+            if (result.kind !== "ok") {
+                const busy =
+                    result.kind === "problem" &&
+                    result.problem.code === "RUN_BEING_EXECUTED";
+                set({
+                    action: "idle",
+                    notice: {
+                        tone: busy ? "info" : "error",
+                        code: busy ? "resume_busy" : "resume_failed",
+                    },
+                });
+                get().refresh();
+                return;
+            }
+            set({
+                action: "idle",
+                notice: {
+                    tone: "info",
+                    code: result.value.approvalPending
+                        ? "approval_pending"
+                        : "resumed",
+                },
+            });
+            catchUpPolls = 0;
+            get().refresh();
         };
 
         return {
@@ -386,10 +453,16 @@ export function createRunStore({
                     cancelRequested: get().cancelRequested || accepted,
                     notice: {
                         tone: "info",
-                        code: accepted ? "cancel_requested" : "already_finished",
+                        // A run that was not being executed ends at once.
+                        code: accepted
+                            ? "cancel_requested"
+                            : result.value.status === "cancelled"
+                              ? "cancelled"
+                              : "already_finished",
                     },
                 });
                 // The run's end comes from the stored status, not from here.
+                catchUpPolls = 0;
                 get().refresh();
             },
 
@@ -421,6 +494,82 @@ export function createRunStore({
                 });
                 catchUpPolls = 0;
                 get().refresh();
+            },
+
+            pause: async () => {
+                const { runId, run, action } = get();
+                if (!runId || action !== "idle") return;
+                if (!run || run.status !== "running") return;
+
+                set({ action: "pausing", notice: null });
+                const mine = generation;
+                const result = await api.pause(workflowId, runId);
+                if (mine !== generation) return;
+
+                if (result.kind !== "ok") {
+                    set({
+                        action: "idle",
+                        notice: { tone: "error", code: "pause_failed" },
+                    });
+                    return;
+                }
+                set({
+                    action: "idle",
+                    notice: {
+                        tone: "info",
+                        code: result.value.pauseRequested
+                            ? "pause_requested"
+                            : "pause_not_running",
+                    },
+                });
+                get().refresh();
+            },
+
+            decide: async (nodeId, decision) => {
+                const { runId, run, action } = get();
+                if (!runId || action !== "idle") return;
+                if (!run || run.status !== "paused") return;
+
+                set({ action: "deciding", notice: null });
+                const mine = generation;
+                const decided = await api.decide(
+                    workflowId,
+                    runId,
+                    nodeId,
+                    decision,
+                );
+                if (mine !== generation) return;
+
+                if (decided.kind !== "ok") {
+                    const conflict =
+                        decided.kind === "problem" &&
+                        (decided.problem.code === "APPROVAL_ALREADY_DECIDED" ||
+                            decided.problem.code === "APPROVAL_NOT_WAITING");
+                    set({
+                        action: "idle",
+                        notice: {
+                            tone: "error",
+                            code: conflict
+                                ? "decision_conflict"
+                                : "decision_failed",
+                        },
+                    });
+                    // What is stored is the truth, whatever this page thought.
+                    if (conflict) get().refresh();
+                    return;
+                }
+                // Recorded. Continuing is a separate, retryable step.
+                set({ action: "resuming" });
+                await continueAfterDecision(mine);
+            },
+
+            continueRun: async () => {
+                const { runId, run, action } = get();
+                if (!runId || action !== "idle") return;
+                if (!run || isTerminalStatus(run.status)) return;
+
+                set({ action: "resuming", notice: null });
+                await continueAfterDecision(generation);
             },
 
             resume: () => {

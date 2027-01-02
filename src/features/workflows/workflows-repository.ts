@@ -37,6 +37,8 @@ type WorkflowRow = WorkflowSummaryRow & {
 export type WorkflowErrorKind =
     | "unauthenticated"
     | "invalid_definition"
+    /** delete: the workflow has a run that is running or paused. */
+    | "has_active_runs"
     | "query_failed";
 
 export class WorkflowRepositoryError extends Error {
@@ -264,7 +266,21 @@ export async function deleteWorkflow(
             .maybeSingle()
             .overrideTypes<{ id: string }, { merge: false }>();
 
-        if (error) throw error;
+        if (error) {
+            // The database refuses with this SQLSTATE while a run of the
+            // workflow is running or paused. Other foreign key violations are
+            // something else, so the message is checked as well.
+            if (
+                error.code === "23503" &&
+                error.message.includes("runs that have not ended")
+            ) {
+                throw new WorkflowRepositoryError(
+                    "has_active_runs",
+                    "The workflow has runs that have not ended.",
+                );
+            }
+            throw error;
+        }
         return data !== null;
     });
 }

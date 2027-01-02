@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+    approvalDecided,
     events,
     nodeCompleted,
     nodeFailed,
     nodeSkipped,
     nodeStarted,
+    nodeWaiting,
     runFailed,
+    runPaused,
+    runResumed,
     runStarted,
     runSucceeded,
 } from "@/features/workflows/run/fixtures";
@@ -212,5 +216,83 @@ describe("toTimeline", () => {
         );
         expect(withBranch[2].summary).toMatch(/false branch/);
         expect(entries[3].summary).toMatch(/already failed/);
+    });
+});
+
+describe("a paused run", () => {
+    const toApproval = events(
+        runStarted("in", "ok", "out"),
+        nodeStarted("in"),
+        nodeCompleted("in", "hi"),
+        nodeStarted("ok", "hi"),
+        nodeWaiting("ok"),
+        runPaused("approval"),
+    );
+
+    it("shows an approval node as waiting, and never as interrupted", () => {
+        const views = deriveNodeViews(toApproval, "paused");
+
+        expect(views.ok).toMatchObject({ status: "waiting", input: "hi" });
+        expect(views.in.status).toBe("succeeded");
+        expect(views.out.status).toBe("pending");
+    });
+
+    it("keeps a recorded decision on the node until the run applies it", () => {
+        const decided = events(
+            runStarted("in", "ok", "out"),
+            nodeStarted("in"),
+            nodeCompleted("in", "hi"),
+            nodeStarted("ok", "hi"),
+            nodeWaiting("ok"),
+            runPaused("approval"),
+            approvalDecided("ok", "approved"),
+        );
+
+        const views = deriveNodeViews(decided, "paused");
+        expect(views.ok).toMatchObject({ status: "waiting", decision: "approved" });
+    });
+
+    it("finishes the node once the resumed run completes it", () => {
+        const all = events(
+            runStarted("in", "ok", "out"),
+            nodeStarted("in"),
+            nodeCompleted("in", "hi"),
+            nodeStarted("ok", "hi"),
+            nodeWaiting("ok"),
+            runPaused("approval"),
+            approvalDecided("ok", "approved"),
+            runResumed("paused"),
+            nodeCompleted("ok", "hi"),
+        );
+
+        const views = deriveNodeViews(all, "running");
+        expect(views.ok).toMatchObject({ status: "succeeded", decision: "approved" });
+    });
+
+    it("does not call a node interrupted just because the run is paused", () => {
+        const midNode = events(runStarted("in", "ai"), nodeStarted("in"));
+
+        expect(deriveNodeViews(midNode, "paused").in.status).toBe("running");
+        expect(deriveNodeViews(midNode, "failed").in.status).toBe("interrupted");
+    });
+
+    it("describes the new events in the timeline", () => {
+        const all = events(
+            runStarted("in", "ok", "out"),
+            nodeStarted("in"),
+            nodeCompleted("in", "hi"),
+            nodeStarted("ok", "hi"),
+            nodeWaiting("ok"),
+            runPaused("approval"),
+            approvalDecided("ok", "rejected"),
+            runResumed("interrupted"),
+        );
+
+        expect(toTimeline(all).slice(4).map((entry) => entry.summary)).toEqual([
+            "Waiting for approval",
+            "Run paused for approval",
+            "Rejected",
+            "Run resumed",
+        ]);
     });
 });

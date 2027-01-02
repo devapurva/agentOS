@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/features/workflows/workflows-runs-repository", () => ({
-    getWorkflowRunCancelState: vi.fn(),
+    getWorkflowRunControlState: vi.fn(),
 }));
 
 import type { WorkflowsSupabaseClient } from "@/features/workflows/workflows-repository";
@@ -10,21 +10,23 @@ import {
     CANCEL_POLL_INTERVAL_MS,
     watchRunCancellation,
 } from "@/features/workflows/workflows-run-cancel-watch";
-import { getWorkflowRunCancelState } from "@/features/workflows/workflows-runs-repository";
-import type { WorkflowRunCancelState } from "@/features/workflows/workflows-runs-data";
+import { getWorkflowRunControlState } from "@/features/workflows/workflows-runs-repository";
+import type { WorkflowRunControlState } from "@/features/workflows/workflows-runs-data";
 
-const read = vi.mocked(getWorkflowRunCancelState);
+const read = vi.mocked(getWorkflowRunControlState);
 const supabase = {} as WorkflowsSupabaseClient;
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const RUN_ID = "a1111111-1111-4111-8111-111111111111";
 
-const running: WorkflowRunCancelState = {
+const running: WorkflowRunControlState = {
     status: "running",
     cancelRequestedAt: null,
+    pauseRequestedAt: null,
 };
-const cancelRequested: WorkflowRunCancelState = {
+const cancelRequested: WorkflowRunControlState = {
     status: "running",
     cancelRequestedAt: "2026-01-01T00:00:00.000Z",
+    pauseRequestedAt: null,
 };
 
 const unhandled: unknown[] = [];
@@ -172,6 +174,29 @@ describe("cancellation", () => {
     });
 });
 
+describe("a run that has paused", () => {
+    it("is not the watcher's to stop: it stops polling without aborting", async () => {
+        read.mockResolvedValue({ ...running, status: "paused" });
+        const { controller } = watch(100);
+        await tick(100);
+        await tick(10_000);
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(controller.signal.aborted).toBe(false);
+    });
+
+    it("ignores a pause request: only a stop request aborts", async () => {
+        read.mockResolvedValue({
+            ...running,
+            pauseRequestedAt: "2026-01-01T00:00:00.000Z",
+        });
+        const { controller } = watch(100);
+        await tick(300);
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(controller.signal.aborted).toBe(false);
+        controller.abort();
+    });
+});
+
 describe("a run that has ended", () => {
     it.each(["succeeded", "failed", "cancelled"] as const)(
         "stops polling when it is %s, without aborting",
@@ -180,6 +205,7 @@ describe("a run that has ended", () => {
             read.mockResolvedValue({
                 status,
                 cancelRequestedAt: "2026-01-01T00:00:00.000Z",
+                pauseRequestedAt: null,
             });
             const { controller } = watch(100);
             await tick(100);
@@ -255,7 +281,7 @@ describe("disposal", () => {
     });
 
     it("ignores a poll that was under way, even one that found a request", async () => {
-        let finish: (state: WorkflowRunCancelState) => void = () => {};
+        let finish: (state: WorkflowRunControlState) => void = () => {};
         read.mockImplementation(
             () =>
                 new Promise((resolve) => {
@@ -319,7 +345,7 @@ describe("a controller aborted by something else", () => {
     });
 
     it("does not abort again after a poll under way when it was aborted", async () => {
-        let finish: (state: WorkflowRunCancelState) => void = () => {};
+        let finish: (state: WorkflowRunControlState) => void = () => {};
         read.mockImplementation(
             () =>
                 new Promise((resolve) => {

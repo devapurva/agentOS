@@ -5,6 +5,7 @@ import {
     RUN_INPUT_MAX_LENGTH,
     buildStartRequest,
     describeProblem,
+    getRunStage,
     isTerminalStatus,
     validateRunInput,
 } from "@/features/workflows/run/run-data";
@@ -78,10 +79,52 @@ describe("describeProblem", () => {
 describe("isTerminalStatus", () => {
     it.each([
         ["running", false],
+        // Paused is not over: it can be resumed, and holds its workflow.
+        ["paused", false],
         ["succeeded", true],
         ["failed", true],
         ["cancelled", true],
     ] as const)("%s -> %s", (status, terminal) => {
         expect(isTerminalStatus(status)).toBe(terminal);
+    });
+});
+
+describe("getRunStage", () => {
+    const base = {
+        status: "running" as const,
+        pauseReason: null,
+        waitingNodeId: null,
+        approvalDecision: null,
+        pauseRequestedAt: null,
+    };
+
+    it.each([
+        [{}, { kind: "running", pauseRequested: false }],
+        [
+            { pauseRequestedAt: "2026-01-01T00:00:00.000Z" },
+            { kind: "running", pauseRequested: true },
+        ],
+        [
+            { status: "paused", pauseReason: "manual" },
+            { kind: "paused" },
+        ],
+        [
+            { status: "paused", pauseReason: "approval", waitingNodeId: "ok" },
+            { kind: "awaiting_approval", nodeId: "ok" },
+        ],
+        [
+            {
+                status: "paused",
+                pauseReason: "approval",
+                waitingNodeId: "ok",
+                approvalDecision: "rejected",
+            },
+            { kind: "approval_decided", nodeId: "ok", decision: "rejected" },
+        ],
+        [{ status: "succeeded" }, { kind: "ended" }],
+        [{ status: "failed" }, { kind: "ended" }],
+        [{ status: "cancelled" }, { kind: "ended" }],
+    ] as const)("%j -> %j", (override, stage) => {
+        expect(getRunStage({ ...base, ...override })).toEqual(stage);
     });
 });

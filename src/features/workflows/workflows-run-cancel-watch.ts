@@ -5,7 +5,7 @@
 import "server-only";
 
 import {
-    getWorkflowRunCancelState,
+    getWorkflowRunControlState,
 } from "@/features/workflows/workflows-runs-repository";
 import type { WorkflowsSupabaseClient } from "@/features/workflows/workflows-repository";
 
@@ -60,7 +60,7 @@ export function watchRunCancellation({
         let cancelRequested = false;
         let ended = false;
         try {
-            const state = await getWorkflowRunCancelState(
+            const state = await getWorkflowRunControlState(
                 supabase,
                 userId,
                 runId,

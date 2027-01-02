@@ -2,7 +2,9 @@ import {
     CircleCheck,
     CircleDashed,
     CircleX,
+    Hourglass,
     LoaderCircle,
+    Pause,
     OctagonAlert,
     SkipForward,
     type LucideIcon,
@@ -35,6 +37,12 @@ export const nodeStatusAppearance: Record<NodeRunStatus, Appearance> = {
         card: "border-primary ring-2 ring-primary/30",
         spin: true,
     },
+    waiting: {
+        label: "Waiting for approval",
+        Icon: Hourglass,
+        chip: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+        card: "border-amber-500/70 ring-2 ring-amber-500/25",
+    },
     succeeded: {
         label: "Completed",
         Icon: CircleCheck,
@@ -63,6 +71,12 @@ export const nodeStatusAppearance: Record<NodeRunStatus, Appearance> = {
 
 export const runStatusAppearance: Record<WorkflowRunStatus, Appearance> = {
     running: nodeStatusAppearance.running,
+    paused: {
+        label: "Paused",
+        Icon: Pause,
+        chip: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+        card: "",
+    },
     succeeded: { ...nodeStatusAppearance.succeeded, label: "Succeeded" },
     failed: nodeStatusAppearance.failed,
     cancelled: {

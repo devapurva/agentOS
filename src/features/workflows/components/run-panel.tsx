@@ -4,9 +4,13 @@ import { useId, useMemo, useState } from "react";
 import {
     ChevronDown,
     ChevronUp,
+    Check,
     CircleAlert,
+    Pause,
     Play,
+    RefreshCw,
     Square,
+    X,
     WifiOff,
 } from "lucide-react";
 import { useBuilderStore, useBuilderStoreApi } from "@/features/workflows/builder/builder-store-context";
@@ -16,6 +20,7 @@ import { RunTimeline } from "@/features/workflows/components/run-timeline";
 import {
     RUN_INPUT_MAX_LENGTH,
     describeProblem,
+    getRunStage,
     isTerminalStatus,
     validateRunInput,
 } from "@/features/workflows/run/run-data";
@@ -37,6 +42,20 @@ const noticeText: Record<NoticeCode, string> = {
     cancel_requested:
         "Stop requested. The run ends when it next checks, and this page keeps following it until then.",
     cancel_failed: "The stop request could not be sent. Try again.",
+    cancelled: "The run was cancelled.",
+    pause_requested:
+        "Pause requested. The run pauses before its next step; a step that is already working finishes first.",
+    pause_failed: "The pause request could not be sent. Try again.",
+    pause_not_running: "The run is not running, so there is nothing to pause.",
+    decision_failed: "The decision could not be recorded. Try again.",
+    decision_conflict:
+        "That approval has already been decided, or is no longer waiting. The run is shown as it is now.",
+    resumed: "The run is continuing.",
+    resume_failed:
+        "The run could not be continued. Its state is unchanged. Try again.",
+    resume_busy:
+        "The run is still being worked on, so it was not continued. Try again if it stops making progress.",
+    approval_pending: "The run is still waiting for an approval.",
     already_finished: "The run had already finished.",
     recovered:
         "The run was marked interrupted. It was not resumed or run again.",
@@ -86,7 +105,11 @@ export function RunPanel() {
     const revision = useBuilderStore((state) => state.revision);
 
     const open = userOpen ?? runId !== null;
+    const stage = run ? getRunStage(run) : null;
+    // Running or paused: the run has not ended, and holds the workflow.
     const running = run !== null && !isTerminalStatus(run.status);
+    const executing = stage?.kind === "running";
+    const paused = running && !executing;
     const submitting = phase === "submitting";
     const runEnded = run !== null && isTerminalStatus(run.status);
 
@@ -118,6 +141,14 @@ export function RunPanel() {
     };
 
     const statusAppearance = run ? runStatusAppearance[run.status] : null;
+    const statusLabel =
+        stage?.kind === "awaiting_approval"
+            ? "Waiting for approval"
+            : stage?.kind === "approval_decided"
+              ? "Decided, paused"
+              : stage?.kind === "running" && stage.pauseRequested
+                ? "Pausing"
+                : undefined;
     const toolId =
         selected?.data.nodeType === "tool" &&
         run &&
@@ -154,7 +185,10 @@ export function RunPanel() {
                         "Loading run…"
                     ) : statusAppearance && run ? (
                         <>
-                            <StatusChip appearance={statusAppearance} />
+                            <StatusChip
+                                appearance={statusAppearance}
+                                label={statusLabel}
+                            />
                             {cancelRequested && running && (
                                 <span>Stop requested</span>
                             )}
@@ -214,6 +248,47 @@ export function RunPanel() {
                             <Play className="size-3.5" aria-hidden="true" />
                             {submitting ? "Starting…" : "Run"}
                         </button>
+                        {executing && (
+                            <button
+                                type="button"
+                                onClick={() => void runStore.getState().pause()}
+                                disabled={
+                                    stage.pauseRequested ||
+                                    cancelRequested ||
+                                    action !== "idle"
+                                }
+                                className={buttonClass}
+                            >
+                                <Pause className="size-3.5" aria-hidden="true" />
+                                {stage.pauseRequested ? "Pause requested" : "Pause run"}
+                            </button>
+                        )}
+                        {(stage?.kind === "paused" ||
+                            stage?.kind === "approval_decided") && (
+                            <button
+                                type="button"
+                                onClick={() => void runStore.getState().continueRun()}
+                                disabled={action !== "idle"}
+                                className={buttonClass}
+                            >
+                                <Play className="size-3.5" aria-hidden="true" />
+                                {action === "resuming"
+                                    ? "Resuming…"
+                                    : stage.kind === "paused"
+                                      ? "Resume run"
+                                      : "Continue run"}
+                            </button>
+                        )}
+                        {paused && (
+                            <button
+                                type="button"
+                                onClick={() => runStore.getState().refresh()}
+                                className={buttonClass}
+                            >
+                                <RefreshCw className="size-3.5" aria-hidden="true" />
+                                Check for updates
+                            </button>
+                        )}
                         {running && (
                             <button
                                 type="button"
@@ -240,6 +315,59 @@ export function RunPanel() {
                             </p>
                         )}
                     </div>
+
+                    {stage?.kind === "awaiting_approval" && (
+                        <div
+                            role="group"
+                            aria-label="Approval needed"
+                            className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+                        >
+                            <p className="break-words">
+                                <span className="font-medium">Approval needed: </span>
+                                {labelFor(stage.nodeId)} is waiting for your
+                                decision. The run continues after you decide;
+                                a rejection ends it as failed.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        void runStore
+                                            .getState()
+                                            .decide(stage.nodeId, "approved")
+                                    }
+                                    disabled={action !== "idle"}
+                                    className={buttonClass}
+                                >
+                                    <Check className="size-3.5" aria-hidden="true" />
+                                    {action === "deciding" || action === "resuming"
+                                        ? "Working…"
+                                        : "Approve"}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        void runStore
+                                            .getState()
+                                            .decide(stage.nodeId, "rejected")
+                                    }
+                                    disabled={action !== "idle"}
+                                    className={buttonClass}
+                                >
+                                    <X className="size-3.5" aria-hidden="true" />
+                                    Reject
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {stage?.kind === "approval_decided" && (
+                        <p className="break-words rounded-lg border border-border bg-background px-3 py-2 text-xs">
+                            {labelFor(stage.nodeId)} was{" "}
+                            {stage.decision === "approved" ? "approved" : "rejected"}
+                            , and the run has not continued yet. Choose
+                            Continue run to carry it on.
+                        </p>
+                    )}
 
                     {startFailure && (
                         <div
@@ -339,7 +467,7 @@ export function RunPanel() {
                                     output node to read it.
                                 </p>
                             )}
-                            {running && (
+                            {executing && (
                                 <details className="rounded-lg border border-border/70 px-3 py-2 text-xs">
                                     <summary className="cursor-pointer font-medium">
                                         Run not progressing?
@@ -349,12 +477,24 @@ export function RunPanel() {
                                             Last recorded activity:{" "}
                                             {formatEventTime(run.heartbeatAt)}. If
                                             the server stopped working on this run,
-                                            you can mark it interrupted. That ends
-                                            it as failed so the workflow is free
-                                            again. It does not resume or run it
-                                            again, and the server refuses while
-                                            the run is still making progress.
+                                            you can try to continue it from where
+                                            it stopped, which the server allows only
+                                            once its previous executor has stopped,
+                                            or mark it interrupted. That ends it as
+                                            failed so the workflow is free again,
+                                            and the server refuses while the run is
+                                            still making progress.
                                         </p>
+                                        <button
+                                            type="button"
+                                            onClick={() => void runStore.getState().continueRun()}
+                                            disabled={action !== "idle"}
+                                            className={buttonClass}
+                                        >
+                                            {action === "resuming"
+                                                ? "Continuing…"
+                                                : "Try to continue"}
+                                        </button>
                                         <button
                                             type="button"
                                             onClick={() => void runStore.getState().recover()}

@@ -10,6 +10,7 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { inspect } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,18 +28,24 @@ import {
 } from "@/features/workflows/engine/types";
 import type { WorkflowsSupabaseClient } from "@/features/workflows/workflows-repository";
 import {
+    resumeWorkflowExecution,
     startWorkflowExecution,
     type StartWorkflowExecutionResult,
 } from "@/features/workflows/workflows-run-executor";
+import type { WorkflowRunLease } from "@/features/workflows/workflows-runs-data";
 import {
     WorkflowRunRepositoryError,
-    appendWorkflowRunEvent,
+    appendWorkflowRunEvent as appendWithLease,
+    claimWorkflowRunExecution,
+    decideWorkflowRunApproval,
     getWorkflowRun,
-    getWorkflowRunCancelState,
+    getWorkflowRunControlState,
     getWorkflowRunSnapshot,
     listWorkflowRunEvents,
     markWorkflowRunInterrupted,
+    renewWorkflowRunLease,
     requestWorkflowRunCancel,
+    requestWorkflowRunPause,
     getActiveWorkflowRun,
     startWorkflowRun,
 } from "@/features/workflows/workflows-runs-repository";
@@ -50,6 +57,7 @@ const migrations = [
     "20261231000000_workflow_node_config.sql",
     "20270101000000_workflow_runs.sql",
     "20270102000000_workflow_run_concurrency_limit.sql",
+    "20270103000000_workflow_run_pause_resume.sql",
 ];
 
 const SUPABASE_STAND_INS = `
@@ -143,6 +151,28 @@ const kindOf = (promise: Promise<unknown>) =>
 
 const newKey = () => crypto.randomUUID();
 
+/** The leases the tests below hold, by run. Their tokens are never shown. */
+const leases = new Map<string, WorkflowRunLease>();
+
+/**
+ * Appends with the run's lease, claiming the run first if this test does not
+ * hold one yet, as an executor does before it writes.
+ */
+async function appendWorkflowRunEvent(
+    client: WorkflowsSupabaseClient,
+    runId: string,
+    event: WorkflowEvent,
+) {
+    let lease = leases.get(runId);
+    if (!lease) {
+        const claim = await claimWorkflowRunExecution(client, runId, newKey());
+        if (claim.outcome !== "claimed") throw new Error("not claimed");
+        lease = claim.lease;
+        leases.set(runId, lease);
+    }
+    return appendWithLease(client, runId, event, lease);
+}
+
 async function newWorkflow(definition: unknown = engine.linear, user = OWNER) {
     const { rows } = await db.query<{ id: string }>(
         `insert into public.workflows (user_id, name, definition)
@@ -179,8 +209,23 @@ const countEvents = async (runId: string) =>
 const silentFor = (runId: string, interval: string) =>
     db.query(
         `update public.workflow_runs
-         set heartbeat_at = clock_timestamp() - $2::interval where id = $1`,
+         set heartbeat_at = clock_timestamp() - $2::interval,
+             lease_expires_at = case when lease_token is null then null
+                 else clock_timestamp() - interval '1 second' end
+         where id = $1`,
         [runId, interval],
+    );
+
+/** Ends a run by hand, as its executor would. */
+const finish = (runId: string) =>
+    db.query(
+        `update public.workflow_runs
+         set status = 'failed', error_code = 'X', error_message = 'x',
+             completed_at = clock_timestamp(), lease_token = null,
+             lease_expires_at = null, lease_claim_key = null,
+             pause_requested_at = null, resume_reason = null
+         where id = $1`,
+        [runId],
     );
 
 const begin = async (workflowId?: string) =>
@@ -198,6 +243,7 @@ beforeEach(async () => {
     // Runs left by one test would count against the per-user limits of the
     // next.
     await db.exec("delete from public.workflow_runs");
+    leases.clear();
 });
 
 describe("the per-user run limit through the repository", () => {
@@ -387,7 +433,7 @@ describe("finding the running run through the repository", () => {
 
     it("answers not_found for a workflow that has been deleted", async () => {
         const workflowId = await newWorkflow();
-        await begin(workflowId);
+        await finish(await begin(workflowId));
         await db.query("delete from public.workflows where id = $1", [workflowId]);
 
         expect(await kindOf(getActiveWorkflowRun(owner, OWNER, workflowId))).toBe("not_found");
@@ -450,6 +496,12 @@ describe("the repository starts runs through the real function", () => {
             await kindOf(startWorkflowRun(owner, { ...params, idempotencyKey: newKey() })),
         ).toBe("stale_revision");
 
+        // A run that has not ended holds its workflow; an ended one only keeps
+        // its snapshot.
+        await expect(
+            db.query("delete from public.workflows where id = $1", [workflowId]),
+        ).rejects.toMatchObject({ code: "23503" });
+        await finish(runId);
         await db.query("delete from public.workflows where id = $1", [workflowId]);
         expect(await getWorkflowRunSnapshot(owner, OWNER, runId)).toMatchObject({
             workflowId: null,
@@ -724,21 +776,25 @@ describe("the repository stores engine events through the real function", () => 
 
 describe("the repository requests cancellation and recovery through the real functions", () => {
     it("records the first request and exposes it to the watcher's read", async () => {
+        // With a lease, so that an executor is there to see the request.
         const runId = await begin();
-        expect(await getWorkflowRunCancelState(owner, OWNER, runId)).toEqual({
+        await claimWorkflowRunExecution(owner, runId, newKey());
+        expect(await getWorkflowRunControlState(owner, OWNER, runId)).toEqual({
             status: "running",
             cancelRequestedAt: null,
+            pauseRequestedAt: null,
         });
 
         expect(await requestWorkflowRunCancel(owner, runId)).toBe("running");
-        const first = await getWorkflowRunCancelState(owner, OWNER, runId);
+        const first = await getWorkflowRunControlState(owner, OWNER, runId);
         expect(first).toEqual({
             status: "running",
             cancelRequestedAt: expect.stringMatching(/^\d{4}-.*\.\d{3}Z$/),
+            pauseRequestedAt: null,
         });
         // A repeat keeps the time of the first.
         expect(await requestWorkflowRunCancel(owner, runId)).toBe("running");
-        expect(await getWorkflowRunCancelState(owner, OWNER, runId)).toEqual(first);
+        expect(await getWorkflowRunControlState(owner, OWNER, runId)).toEqual(first);
     });
 
     it("maps a requested cancellation to cancelled, and an unrequested one to failed", async () => {
@@ -782,9 +838,10 @@ describe("the repository requests cancellation and recovery through the real fun
             [runId],
         );
         expect(await requestWorkflowRunCancel(owner, runId)).toBe("failed");
-        expect(await getWorkflowRunCancelState(owner, OWNER, runId)).toEqual({
+        expect(await getWorkflowRunControlState(owner, OWNER, runId)).toEqual({
             status: "failed",
             cancelRequestedAt: null,
+            pauseRequestedAt: null,
         });
         expect(await kindOf(requestWorkflowRunCancel(other, runId))).toBe("not_found");
         expect(await kindOf(markWorkflowRunInterrupted(other, runId))).toBe("not_found");
@@ -830,12 +887,12 @@ describe("reads are limited to the owner by both the filter and RLS", () => {
         // The right user ID on someone else's session: RLS alone.
         expect(await getWorkflowRun(other, OWNER, runId)).toBeNull();
         expect(await getWorkflowRunSnapshot(other, OWNER, runId)).toBeNull();
-        expect(await getWorkflowRunCancelState(other, OWNER, runId)).toBeNull();
+        expect(await getWorkflowRunControlState(other, OWNER, runId)).toBeNull();
         expect(await listWorkflowRunEvents(other, OWNER, runId)).toEqual([]);
         // Someone else's ID on the owner's session: the filter alone.
         expect(await getWorkflowRun(owner, OTHER, runId)).toBeNull();
         expect(await getWorkflowRunSnapshot(owner, OTHER, runId)).toBeNull();
-        expect(await getWorkflowRunCancelState(owner, OTHER, runId)).toBeNull();
+        expect(await getWorkflowRunControlState(owner, OTHER, runId)).toBeNull();
         expect(await listWorkflowRunEvents(owner, OTHER, runId)).toEqual([]);
         // And the owner sees it.
         expect(await getWorkflowRun(owner, OWNER, runId)).not.toBeNull();
@@ -1225,5 +1282,423 @@ describe("the executor when an event cannot be stored", () => {
             status: "failed",
             error_code: "RUN_INTERRUPTED",
         });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Pause, approval, resume and recovery, against the Day 22 migration.
+// ---------------------------------------------------------------------------
+
+const eventTypes = (events: readonly WorkflowEvent[]) =>
+    events.map((event) => event.type);
+
+async function claimOf(runId: string, client = owner, key = newKey()) {
+    const claim = await claimWorkflowRunExecution(client, runId, key);
+    if (claim.outcome !== "claimed") throw new Error(`Got ${claim.outcome}.`);
+    return claim;
+}
+
+/**
+ * A run whose executor stopped in the middle of the agent node: the history
+ * ends at node.started, and the lease has expired.
+ */
+async function strandedMidNode(workflowId: string) {
+    const runId = await begin(workflowId);
+    const { lease } = await claimOf(runId);
+    await engine
+        .run({
+            runId,
+            onEvent: async (event) => {
+                await appendWithLease(owner, runId, event, lease);
+                if (event.type === "node.started" && event.nodeId === "ai") {
+                    throw new Error("The executor stopped.");
+                }
+            },
+        })
+        .catch(() => undefined);
+    await silentFor(runId, "1 minute");
+    return { runId, lease };
+}
+
+describe("claiming a run through the repository", () => {
+    it("hands out a lease that the repository keeps out of sight", async () => {
+        const runId = await begin();
+        const claim = await claimOf(runId);
+
+        expect(claim).toMatchObject({ outcome: "claimed", mode: "start", lastSeq: 0 });
+        expect(JSON.stringify(claim)).not.toMatch(/token|[0-9a-f]{8}-[0-9a-f]{4}-/);
+        expect(inspect(claim, { depth: 5 })).toContain("redacted");
+        expect(String(claim.lease)).toBe("[WorkflowRunLease]");
+        expect(await readRun(runId)).toMatchObject({ status: "running" });
+    });
+
+    it("answers a repeated claim with the same lease, and refuses another executor", async () => {
+        const runId = await begin();
+        const key = newKey();
+        const first = await claimOf(runId, owner, key);
+        const again = await claimOf(runId, owner, key);
+
+        // Either token writes, because they are the same one.
+        const event = (seq: number): WorkflowEvent => ({
+            runId,
+            seq,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            type: "run.started",
+            payload: { input: "hi", nodeIds: ["in", "up", "out"] },
+        });
+        expect(await appendWithLease(owner, runId, event(1), again.lease)).toBe("running");
+        expect(again.lease.expiresAt).toBe(first.lease.expiresAt);
+
+        expect(await kindOf(claimWorkflowRunExecution(owner, runId, newKey()))).toBe(
+            "lease_held",
+        );
+        expect(await kindOf(claimWorkflowRunExecution(other, runId, newKey()))).toBe(
+            "not_found",
+        );
+    });
+
+    it("fences an executor whose lease was taken over, and lets the new one renew", async () => {
+        const runId = await begin();
+        const { lease: old } = await claimOf(runId);
+        await silentFor(runId, "1 minute");
+        const taken = await claimWorkflowRunExecution(owner, runId, newKey());
+
+        expect(taken).toMatchObject({ outcome: "claimed", mode: "start" });
+        if (taken.outcome !== "claimed") return;
+        const started: WorkflowEvent = {
+            runId,
+            seq: 1,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            type: "run.started",
+            payload: { input: "hi", nodeIds: ["in", "up", "out"] },
+        };
+        expect(await kindOf(appendWithLease(owner, runId, started, old))).toBe(
+            "stale_lease",
+        );
+        expect(await kindOf(renewWorkflowRunLease(owner, runId, old))).toBe("stale_lease");
+        expect(await countEvents(runId)).toBe(0);
+
+        const before = taken.lease.expiresAt;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await renewWorkflowRunLease(owner, runId, taken.lease);
+        expect(Date.parse(taken.lease.expiresAt)).toBeGreaterThan(Date.parse(before));
+        expect(await appendWithLease(owner, runId, started, taken.lease)).toBe("running");
+    });
+
+    it("cancels instead of claiming a run the user stopped while nobody ran it", async () => {
+        const runId = await begin();
+        await claimOf(runId);
+        await requestWorkflowRunCancel(owner, runId);
+        await silentFor(runId, "1 minute");
+
+        expect(await claimWorkflowRunExecution(owner, runId, newKey())).toEqual({
+            outcome: "cancelled",
+            lastSeq: 0,
+        });
+        expect(await readRun(runId)).toMatchObject({
+            status: "cancelled",
+            error_code: "RUN_CANCELLED",
+        });
+    });
+
+    it("refuses a claim on a run that has ended", async () => {
+        const runId = await begin();
+        await finish(runId);
+        expect(await kindOf(claimWorkflowRunExecution(owner, runId, newKey()))).toBe("run_ended");
+    });
+});
+
+describe("pausing and deciding through the repository", () => {
+    it("records a pause request only for a run that is running", async () => {
+        const runId = await begin();
+        await claimOf(runId);
+        expect(await requestWorkflowRunPause(owner, runId)).toBe("running");
+        expect(await getWorkflowRunControlState(owner, OWNER, runId)).toMatchObject({
+            pauseRequestedAt: expect.stringMatching(/Z$/),
+        });
+        expect(await kindOf(requestWorkflowRunPause(other, runId))).toBe("not_found");
+
+        await finish(runId);
+        expect(await requestWorkflowRunPause(owner, runId)).toBe("failed");
+    });
+
+    it("refuses a decision where no approval waits, and keeps decisions final", async () => {
+        const workflowId = await newWorkflow(engine.approving);
+        const run = await started(workflowId);
+        expect(await run.completion).toMatchObject({
+            status: "paused",
+            reason: "approval",
+            nodeId: "ok",
+        });
+
+        expect(await kindOf(decideWorkflowRunApproval(owner, run.runId, "in", "approved"))).toBe(
+            "approval_not_waiting",
+        );
+        expect(await kindOf(decideWorkflowRunApproval(other, run.runId, "ok", "approved"))).toBe(
+            "not_found",
+        );
+        expect(await decideWorkflowRunApproval(owner, run.runId, "ok", "approved")).toBe(
+            "approved",
+        );
+        // The same decision again is the same answer; another is refused.
+        expect(await decideWorkflowRunApproval(owner, run.runId, "ok", "approved")).toBe(
+            "approved",
+        );
+        expect(await kindOf(decideWorkflowRunApproval(owner, run.runId, "ok", "rejected"))).toBe(
+            "approval_decided",
+        );
+        expect(
+            (await listWorkflowRunEvents(owner, OWNER, run.runId)).filter(
+                (event) => event.type === "approval.decided",
+            ),
+        ).toHaveLength(1);
+    });
+});
+
+describe("the executor pauses and resumes against the real database", () => {
+    it("pauses at the next node boundary when asked, and resumes from the history", async () => {
+        const workflowId = await newWorkflow();
+        const hold = gate();
+        const run = await started(workflowId, { handlers: handlersWith(hold.agent) });
+        await vi.waitFor(() => expect(hold.called()).toBe(true));
+
+        expect(await requestWorkflowRunPause(owner, run.runId)).toBe("running");
+        // Never in the middle of a node: the agent finishes first.
+        hold.release("done");
+        expect(await run.completion).toEqual({
+            status: "paused",
+            runId: run.runId,
+            reason: "manual",
+            nodeId: "up",
+        });
+        expect(await readRun(run.runId)).toMatchObject({
+            status: "paused",
+            pause_reason: "manual",
+            lease_token: null,
+            pause_requested_at: null,
+        });
+        expect(await getActiveWorkflowRun(owner, OWNER, workflowId)).toMatchObject({
+            id: run.runId,
+            status: "paused",
+        });
+
+        const agent = vi.fn(engine.fakeHandlers().agent);
+        const resumed = await resumeWorkflowExecution(
+            { runId: run.runId },
+            { supabase: owner, ...fast, handlers: handlersWith(agent) },
+        );
+        expect(resumed).toMatchObject({ status: "resumed", mode: "paused" });
+        if (resumed.status !== "resumed") return;
+        expect(await resumed.completion).toEqual({ status: "succeeded", runId: run.runId });
+
+        // A finished node never runs again.
+        expect(agent).not.toHaveBeenCalled();
+        const events = await listWorkflowRunEvents(owner, OWNER, run.runId);
+        const pausedAt = eventTypes(events).indexOf("run.paused");
+        expect(events[pausedAt + 1]).toMatchObject({
+            type: "run.resumed",
+            payload: { reason: "paused" },
+        });
+        expect(replayEvents(events)).toMatchObject({ status: "succeeded" });
+        expect(await readRun(run.runId)).toMatchObject({ status: "succeeded", lease_token: null });
+    });
+
+    it("waits at an approval, runs nothing until it is decided, then continues", async () => {
+        const workflowId = await newWorkflow(engine.approving);
+        const run = await started(workflowId);
+        expect(await run.completion).toMatchObject({ status: "paused", reason: "approval" });
+        const stored = await countEvents(run.runId);
+
+        const agent = vi.fn(engine.fakeHandlers().agent);
+        const options = { supabase: owner, ...fast, handlers: handlersWith(agent) };
+        expect(await resumeWorkflowExecution({ runId: run.runId }, options)).toEqual({
+            status: "approval_pending",
+            runId: run.runId,
+        });
+        expect(await countEvents(run.runId)).toBe(stored);
+
+        await decideWorkflowRunApproval(owner, run.runId, "ok", "approved");
+        const resumed = await resumeWorkflowExecution({ runId: run.runId }, options);
+        expect(resumed).toMatchObject({ status: "resumed", mode: "paused" });
+        if (resumed.status !== "resumed") return;
+        expect(await resumed.completion).toEqual({ status: "succeeded", runId: run.runId });
+
+        const events = await listWorkflowRunEvents(owner, OWNER, run.runId);
+        const tail = eventTypes(events).slice(
+            eventTypes(events).indexOf("node.waiting"),
+        );
+        expect(tail.slice(0, 5)).toEqual([
+            "node.waiting",
+            "run.paused",
+            "approval.decided",
+            "run.resumed",
+            "node.completed",
+        ]);
+        expect(replayEvents(events)).toMatchObject({ status: "succeeded" });
+        // The agent ran once, before the approval, and not again.
+        expect(agent).not.toHaveBeenCalled();
+    });
+
+    it("fails the run as APPROVAL_REJECTED when the approval is rejected", async () => {
+        const workflowId = await newWorkflow(engine.approving);
+        const run = await started(workflowId);
+        await run.completion;
+
+        await decideWorkflowRunApproval(owner, run.runId, "ok", "rejected");
+        const resumed = await resumeWorkflowExecution(
+            { runId: run.runId },
+            { supabase: owner, ...fast },
+        );
+        if (resumed.status !== "resumed") throw new Error(resumed.status);
+        expect(await resumed.completion).toMatchObject({
+            status: "failed",
+            failure: { nodeId: "ok", error: { code: "APPROVAL_REJECTED" } },
+        });
+        expect(await readRun(run.runId)).toMatchObject({
+            status: "failed",
+            error_code: "APPROVAL_REJECTED",
+            waiting_node_id: null,
+        });
+    });
+
+    it("lets a paused run be cancelled at once, and then refuses to resume it", async () => {
+        const workflowId = await newWorkflow(engine.approving);
+        const run = await started(workflowId);
+        await run.completion;
+
+        expect(await requestWorkflowRunCancel(owner, run.runId)).toBe("cancelled");
+        expect(await resumeWorkflowExecution({ runId: run.runId }, { supabase: owner })).toMatchObject({
+            status: "run_ended",
+        });
+    });
+});
+
+describe("the executor recovers and is fenced against the real database", () => {
+    it("recovers a run stopped in the middle of a node, and runs that node again", async () => {
+        const workflowId = await newWorkflow();
+        const { runId } = await strandedMidNode(workflowId);
+
+        const resumed = await resumeWorkflowExecution(
+            { runId },
+            { supabase: owner, ...fast },
+        );
+        expect(resumed).toMatchObject({ status: "resumed", mode: "interrupted" });
+        if (resumed.status !== "resumed") return;
+        expect(await resumed.completion).toEqual({ status: "succeeded", runId });
+
+        const events = await listWorkflowRunEvents(owner, OWNER, runId);
+        expect(events[3]).toMatchObject({ type: "node.started", nodeId: "ai" });
+        expect(events[4]).toMatchObject({
+            type: "run.resumed",
+            payload: { reason: "interrupted" },
+        });
+        // At least once: the node that was in flight starts a second time.
+        expect(events[5]).toMatchObject({ type: "node.started", nodeId: "ai" });
+        expect(await readRun(runId)).toMatchObject({ status: "succeeded", recovery_count: 1 });
+    });
+
+    it("stops recovering after three recoveries", async () => {
+        const { runId } = await strandedMidNode(await newWorkflow());
+        await db.query("update public.workflow_runs set recovery_count = 3 where id = $1", [runId]);
+
+        expect(await resumeWorkflowExecution({ runId }, { supabase: owner })).toMatchObject({
+            status: "budget_exhausted",
+        });
+    });
+
+    it("does not take over a run that another executor holds", async () => {
+        const hold = gate();
+        const run = await started(await newWorkflow(), { handlers: handlersWith(hold.agent) });
+        await vi.waitFor(() => expect(hold.called()).toBe(true));
+
+        expect(await resumeWorkflowExecution({ runId: run.runId }, { supabase: owner })).toMatchObject({
+            status: "being_executed",
+        });
+        hold.release();
+        expect(await run.completion).toMatchObject({ status: "succeeded" });
+    });
+
+    it("stops writing once another executor has taken the run over", async () => {
+        const hold = gate();
+        const run = await started(await newWorkflow(), { handlers: handlersWith(hold.agent) });
+        await vi.waitFor(() => expect(hold.called()).toBe(true));
+        const stored = await countEvents(run.runId);
+
+        await silentFor(run.runId, "1 minute");
+        const taken = await claimWorkflowRunExecution(owner, run.runId, newKey());
+        expect(taken).toMatchObject({ outcome: "claimed", mode: "interrupted" });
+
+        hold.release();
+        expect(await run.completion).toMatchObject({ status: "lease_lost", runId: run.runId });
+        expect(await countEvents(run.runId)).toBe(stored);
+        expect(await readRun(run.runId)).toMatchObject({ status: "running", last_seq: stored });
+    });
+
+    it("notices a lost lease while a node is still working", async () => {
+        const hold = gate();
+        const run = await started(await newWorkflow(), {
+            handlers: handlersWith(hold.agent),
+            leaseRenewIntervalMs: 20,
+        });
+        await vi.waitFor(() => expect(hold.called()).toBe(true));
+        const stored = await countEvents(run.runId);
+
+        await silentFor(run.runId, "1 minute");
+        await claimOf(run.runId);
+
+        // The agent is never released: the renewal is what stops the run.
+        expect(await run.completion).toMatchObject({ status: "lease_lost" });
+        expect(await countEvents(run.runId)).toBe(stored);
+    });
+
+    it("leaves a run whose claim failed to be claimed again, from the start", async () => {
+        const workflowId = await newWorkflow();
+        const unreachable = new Proxy(owner, {
+            get(target, property) {
+                if (property !== "rpc") return Reflect.get(target, property);
+                return async (name: string, args: Record<string, unknown>) =>
+                    name === "claim_workflow_run_execution"
+                        ? { data: null, error: { code: "08006", message: "down" } }
+                        : target.rpc(name, args);
+            },
+        });
+        const run = await started(workflowId, { supabase: unreachable });
+        expect(await run.completion).toMatchObject({
+            status: "persistence_failed",
+            stage: "claim",
+            cause: "query_failed",
+        });
+        expect(await countEvents(run.runId)).toBe(0);
+
+        const resumed = await resumeWorkflowExecution(
+            { runId: run.runId },
+            { supabase: owner, ...fast },
+        );
+        expect(resumed).toMatchObject({ status: "resumed", mode: "start" });
+        if (resumed.status !== "resumed") return;
+        expect(await resumed.completion).toMatchObject({ status: "succeeded" });
+    });
+
+    it("repeats a claim whose answer was lost with the same key, and gets its lease back", async () => {
+        const keys: unknown[] = [];
+        let lostOnce = false;
+        const flaky = new Proxy(owner, {
+            get(target, property) {
+                if (property !== "rpc") return Reflect.get(target, property);
+                return async (name: string, args: Record<string, unknown>) => {
+                    if (name !== "claim_workflow_run_execution") return target.rpc(name, args);
+                    keys.push(args.p_claim_key);
+                    const answer = await target.rpc(name, args);
+                    if (lostOnce) return answer;
+                    lostOnce = true;
+                    return { data: null, error: { code: "08006", message: "lost" } };
+                };
+            },
+        });
+        const run = await started(await newWorkflow(), { supabase: flaky });
+
+        expect(await run.completion).toMatchObject({ status: "succeeded" });
+        expect(keys).toHaveLength(2);
+        expect(keys[0]).toBe(keys[1]);
     });
 });

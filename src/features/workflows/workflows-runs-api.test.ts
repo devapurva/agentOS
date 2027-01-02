@@ -46,12 +46,16 @@ import {
     EXECUTION_ENABLED_VARIABLE,
     activeRunHandler,
     cancelRunHandler,
+    decideApprovalHandler,
     getRunHandler,
+    pauseRunHandler,
     recoverRunHandler,
+    resumeRunHandler,
     startRunHandler,
 } from "@/features/workflows/workflows-runs-api";
 import {
     appendWorkflowRunEvent,
+    claimWorkflowRunExecution,
     startWorkflowRun,
 } from "@/features/workflows/workflows-runs-repository";
 
@@ -62,6 +66,7 @@ const migrations = [
     "20261231000000_workflow_node_config.sql",
     "20270101000000_workflow_runs.sql",
     "20270102000000_workflow_run_concurrency_limit.sql",
+    "20270103000000_workflow_run_pause_resume.sql",
 ];
 const STAND_INS = `
     create role anon nologin;
@@ -231,6 +236,27 @@ async function active(workflowId: string) {
     return { response, json: (await response.json()) as Json };
 }
 const cancel = (w: string, r: string) => act(cancelRunHandler, w, r);
+const pause = (w: string, r: string) => act(pauseRunHandler, w, r);
+const resume = (w: string, r: string) => act(resumeRunHandler, w, r);
+async function decide(w: string, r: string, payload: unknown) {
+    const response = await decideApprovalHandler(
+        new Request(url(`${w}/runs/${r}/approval`), {
+            method: "POST",
+            body: typeof payload === "string" ? payload : JSON.stringify(payload),
+        }),
+        runParams(w, r),
+    );
+    return { response, json: (await response.json()) as Json };
+}
+
+/** A run that has started and is waiting at the approval node "ok". */
+async function approvalRun() {
+    const workflowId = await newWorkflow(engine.approving);
+    const { json } = await start(workflowId);
+    await finishBackgroundWork();
+    mocks.afterCallbacks = [];
+    return { workflowId, runId: json.data?.runId as string };
+}
 const recover = (w: string, r: string) => act(recoverRunHandler, w, r);
 
 /** Runs what the handler gave to after(), as the platform would. */
@@ -246,20 +272,34 @@ async function strandedRun(workflowId: string, user = OWNER) {
         input: "hi",
         idempotencyKey: crypto.randomUUID(),
     });
-    await appendWorkflowRunEvent(client, runId, {
+    const claim = await claimWorkflowRunExecution(
+        client,
         runId,
-        seq: 1,
-        timestamp: "2026-01-01T00:00:00.000Z",
-        type: "run.started",
-        payload: { input: "hi", nodeIds: ["in", "up", "out"] },
-    });
+        crypto.randomUUID(),
+    );
+    if (claim.outcome !== "claimed") throw new Error("Not claimed.");
+    await appendWorkflowRunEvent(
+        client,
+        runId,
+        {
+            runId,
+            seq: 1,
+            timestamp: "2026-01-01T00:00:00.000Z",
+            type: "run.started",
+            payload: { input: "hi", nodeIds: ["in", "up", "out"] },
+        },
+        claim.lease,
+    );
     return runId;
 }
 
 const goStale = (runId: string, interval = "16 minutes") =>
     db.query(
         `update public.workflow_runs
-         set heartbeat_at = clock_timestamp() - $2::interval where id = $1`,
+         set heartbeat_at = clock_timestamp() - $2::interval,
+             lease_expires_at = case when lease_token is null then null
+                 else clock_timestamp() - interval '1 second' end
+         where id = $1`,
         [runId, interval],
     );
 
@@ -781,7 +821,7 @@ describe("GET /api/workflows/[id]/runs/[runId]", () => {
         ["3", 5],
         ["7", 1],
         ["8", 0],
-        ["402", 0],
+        ["448", 0],
     ])("returns only the events after afterSeq=%s", async (afterSeq, count) => {
         const { workflowId, runId } = await finishedRun();
 
@@ -792,7 +832,7 @@ describe("GET /api/workflows/[id]/runs/[runId]", () => {
         expect(events.every(({ seq }) => seq > Number(afterSeq))).toBe(true);
     });
 
-    it.each(["-1", "1.5", "abc", "", "403", "1e2", "0x10", "99999999999"])(
+    it.each(["-1", "1.5", "abc", "", "449", "1e2", "0x10", "99999999999"])(
         "answers 400 for afterSeq=%j",
         async (afterSeq) => {
             const { workflowId, runId } = await finishedRun();
@@ -1136,5 +1176,249 @@ describe("POST /api/workflows/[id]/runs/[runId]/recover", () => {
 
         expect(response.status).toBe(500);
         expect(JSON.stringify(json)).not.toContain("secret");
+    });
+});
+
+describe("pausing, approving and resuming a run", () => {
+    it("starts a workflow with an approval and leaves it paused and active", async () => {
+        const { workflowId, runId } = await approvalRun();
+
+        expect(await row(runId)).toMatchObject({
+            status: "paused",
+            pause_reason: "approval",
+            waiting_node_id: "ok",
+            approval_decision: null,
+        });
+        const { json } = await active(workflowId);
+        expect(json.data).toEqual({
+            run: {
+                runId,
+                status: "paused",
+                workflowRevision: 1,
+                startedAt: expect.any(String),
+            },
+        });
+        const read_ = await read(workflowId, runId);
+        expect(read_.json.data?.run).toMatchObject({
+            status: "paused",
+            pauseReason: "approval",
+            waitingNodeId: "ok",
+            approvalDecision: null,
+        });
+        // Never the lease, whatever the run is doing.
+        expect(JSON.stringify(read_.json)).not.toMatch(/lease|token|claim/i);
+    });
+
+    it("refuses a workflow with more approval nodes than a run has room for", async () => {
+        const ids = ["a1", "a2", "a3", "a4", "a5", "a6"];
+        const many = engine.definition(
+            [
+                engine.node("in", "input"),
+                ...ids.map((id) => engine.node(id, "approval")),
+                engine.node("out", "output"),
+            ],
+            [
+                engine.edge("in", "a1"),
+                ...ids.slice(1).map((id, i) => engine.edge(ids[i], id)),
+                engine.edge("a6", "out"),
+            ],
+        );
+        const workflowId = await newWorkflow(many);
+        const before = await fingerprint();
+
+        const { response, json } = await start(workflowId);
+
+        expect(response.status).toBe(422);
+        expect(json.error?.code).toBe("TOO_MANY_APPROVALS");
+        // Nothing was created for it.
+        expect(await fingerprint()).toEqual(before);
+        expect(mocks.afterCallbacks).toHaveLength(0);
+    });
+
+    describe("pause", () => {
+        it("records the request for a run that is being executed: 202", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+
+            const { response, json } = await pause(workflowId, runId);
+
+            expect(response.status).toBe(202);
+            expect(json.data).toEqual({ runId, status: "running", pauseRequested: true });
+            expect((await row(runId)).pause_requested_at).not.toBeNull();
+        });
+
+        it("leaves a paused or finished run alone: 200", async () => {
+            const { workflowId, runId } = await approvalRun();
+            const paused = await pause(workflowId, runId);
+            expect(paused.response.status).toBe(200);
+            expect(paused.json.data).toEqual({
+                runId,
+                status: "paused",
+                pauseRequested: false,
+            });
+
+            await cancel(workflowId, runId);
+            const ended = await pause(workflowId, runId);
+            expect(ended.json.data).toMatchObject({
+                status: "cancelled",
+                pauseRequested: false,
+            });
+        });
+
+        it("answers 404 for a run that is not the caller's or does not belong here", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            signIn(OTHER);
+            expect((await pause(workflowId, runId)).response.status).toBe(404);
+            signIn(OWNER);
+            expect((await pause(await newWorkflow(), runId)).response.status).toBe(404);
+            signIn(null);
+            expect((await pause(workflowId, runId)).response.status).toBe(401);
+        });
+    });
+
+    describe("approval", () => {
+        it.each([
+            ["not JSON", "nope"],
+            ["no decision", { nodeId: "ok" }],
+            ["an unknown decision", { nodeId: "ok", decision: "maybe" }],
+            ["an empty node", { nodeId: "", decision: "approved" }],
+            ["an extra key", { nodeId: "ok", decision: "approved", by: "me" }],
+        ])("answers 400 for %s", async (_name, payload) => {
+            const { workflowId, runId } = await approvalRun();
+            const { response, json } = await decide(workflowId, runId, payload);
+            expect(response.status).toBe(400);
+            expect(json.error?.code).toBe("INVALID_REQUEST");
+            expect((await row(runId)).approval_decision).toBeNull();
+        });
+
+        it("records a decision, repeats it harmlessly and refuses a different one", async () => {
+            const { workflowId, runId } = await approvalRun();
+            const approve = { nodeId: "ok", decision: "approved" };
+
+            const first = await decide(workflowId, runId, approve);
+            expect(first.response.status).toBe(200);
+            expect(first.json.data).toEqual({ runId, nodeId: "ok", decision: "approved" });
+            const again = await decide(workflowId, runId, approve);
+            expect(again.response.status).toBe(200);
+
+            const conflict = await decide(workflowId, runId, { ...approve, decision: "rejected" });
+            expect(conflict.response.status).toBe(409);
+            expect(conflict.json.error?.code).toBe("APPROVAL_ALREADY_DECIDED");
+            expect(await row(runId)).toMatchObject({
+                status: "paused",
+                approval_decision: "approved",
+            });
+            // It is recorded, not acted on: the run waits to be resumed.
+            expect(mocks.afterCallbacks).toHaveLength(0);
+        });
+
+        it("refuses a node that is not waiting, and hides the run from others", async () => {
+            const { workflowId, runId } = await approvalRun();
+            const wrong = await decide(workflowId, runId, { nodeId: "in", decision: "approved" });
+            expect(wrong.response.status).toBe(409);
+            expect(wrong.json.error?.code).toBe("APPROVAL_NOT_WAITING");
+
+            signIn(OTHER);
+            expect(
+                (await decide(workflowId, runId, { nodeId: "ok", decision: "approved" })).response.status,
+            ).toBe(404);
+            signIn(null);
+            expect(
+                (await decide(workflowId, runId, { nodeId: "ok", decision: "approved" })).response.status,
+            ).toBe(401);
+        });
+    });
+
+    describe("resume", () => {
+        it("does not run a run whose approval has no decision: 200", async () => {
+            const { workflowId, runId } = await approvalRun();
+            const events = (await row(runId)).last_seq;
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(200);
+            expect(json.data).toEqual({
+                runId,
+                status: "paused",
+                approvalPending: true,
+            });
+            expect(mocks.afterCallbacks).toHaveLength(0);
+            expect((await row(runId)).last_seq).toBe(events);
+        });
+
+        it("continues an approved run in the background: 202, then it succeeds", async () => {
+            const { workflowId, runId } = await approvalRun();
+            await decide(workflowId, runId, { nodeId: "ok", decision: "approved" });
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(202);
+            expect(json.data).toEqual({ runId, status: "running", mode: "paused" });
+            expect(mocks.afterCallbacks).toHaveLength(1);
+            await finishBackgroundWork();
+            expect(await row(runId)).toMatchObject({ status: "succeeded", lease_token: null });
+        });
+
+        it("ends a rejected run as failed", async () => {
+            const { workflowId, runId } = await approvalRun();
+            await decide(workflowId, runId, { nodeId: "ok", decision: "rejected" });
+            await resume(workflowId, runId);
+            await finishBackgroundWork();
+
+            expect(await row(runId)).toMatchObject({
+                status: "failed",
+                error_code: "APPROVAL_REJECTED",
+            });
+        });
+
+        it("refuses a run that is being executed: 409", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(409);
+            expect(json.error?.code).toBe("RUN_BEING_EXECUTED");
+            expect(mocks.afterCallbacks).toHaveLength(0);
+        });
+
+        it("recovers a run whose executor stopped", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            await goStale(runId, "1 minute");
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(202);
+            expect(json.data).toMatchObject({ mode: "interrupted" });
+            await finishBackgroundWork();
+            expect(await row(runId)).toMatchObject({ status: "succeeded", recovery_count: 1 });
+        });
+
+        it("refuses an ended run: 409", async () => {
+            const { workflowId, runId } = await approvalRun();
+            await cancel(workflowId, runId);
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(409);
+            expect(json.error?.code).toBe("RUN_ENDED");
+        });
+
+        it("answers 503 while execution is off, 404 for another user's run, and 401 signed out", async () => {
+            const { workflowId, runId } = await approvalRun();
+            vi.stubEnv(EXECUTION_ENABLED_VARIABLE, "false");
+            const off = await resume(workflowId, runId);
+            expect(off.response.status).toBe(503);
+            expect(off.json.error?.code).toBe("EXECUTION_DISABLED");
+            vi.stubEnv(EXECUTION_ENABLED_VARIABLE, "true");
+
+            signIn(OTHER);
+            expect((await resume(workflowId, runId)).response.status).toBe(404);
+            signIn(null);
+            expect((await resume(workflowId, runId)).response.status).toBe(401);
+            expect(mocks.afterCallbacks).toHaveLength(0);
+        });
     });
 });

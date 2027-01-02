@@ -4,23 +4,34 @@ vi.mock("server-only", () => ({}));
 
 import type { WorkflowEvent } from "@/features/workflows/engine/events";
 import type { WorkflowsSupabaseClient } from "@/features/workflows/workflows-repository";
+import { inspect } from "node:util";
 import {
     WorkflowRunRepositoryError,
     appendWorkflowRunEvent,
+    claimWorkflowRunExecution,
+    decideWorkflowRunApproval,
+    getActiveWorkflowRun,
     getWorkflowRun,
-    getWorkflowRunCancelState,
+    getWorkflowRunControlState,
     getWorkflowRunSnapshot,
     listWorkflowRunEvents,
     markWorkflowRunInterrupted,
+    renewWorkflowRunLease,
     requestWorkflowRunCancel,
+    requestWorkflowRunPause,
     startWorkflowRun,
 } from "@/features/workflows/workflows-runs-repository";
-import type { WorkflowRunErrorKind } from "@/features/workflows/workflows-runs-data";
+import {
+    WorkflowRunLease,
+    type WorkflowRunErrorKind,
+} from "@/features/workflows/workflows-runs-data";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const RUN_ID = "a1111111-1111-4111-8111-111111111111";
 const WORKFLOW_ID = "e1111111-1111-4111-8111-111111111111";
 const KEY = "f1111111-1111-4111-8111-111111111111";
+const TOKEN = "d1111111-1111-4111-8111-111111111111";
+const lease = () => new WorkflowRunLease(TOKEN, "2026-01-01T00:06:00.000Z");
 
 type Call = { method: string; args: unknown[] };
 type Result = { data: unknown; error: unknown };
@@ -58,6 +69,7 @@ function createClient(...results: (Result | Error)[]) {
                 "select",
                 "eq",
                 "gt",
+                "in",
                 "order",
                 "limit",
                 "maybeSingle",
@@ -141,7 +153,7 @@ describe("startWorkflowRun", () => {
         ["null", null],
         ["a missing created", [{ run_id: RUN_ID, status: "running" }]],
         ["a text created", [{ run_id: RUN_ID, status: "running", created: "true" }]],
-        ["an unknown status", [{ run_id: RUN_ID, status: "paused", created: true }]],
+        ["an unknown status", [{ run_id: RUN_ID, status: "archived", created: true }]],
         ["a malformed run ID", [{ run_id: "x", status: "running", created: true }]],
         ["an extra column", [{ run_id: RUN_ID, status: "running", created: true, x: 1 }]],
     ])("rejects %s", async (_name, data) => {
@@ -187,22 +199,22 @@ describe("appendWorkflowRunEvent", () => {
     it("passes the run and the event, and returns the status", async () => {
         const { client, rpcCalls } = createClient(ok("running"));
         await expect(
-            appendWorkflowRunEvent(client, RUN_ID, event),
+            appendWorkflowRunEvent(client, RUN_ID, event, lease()),
         ).resolves.toBe("running");
         expect(rpcCalls).toEqual([
             {
                 name: "append_workflow_run_event",
-                args: { p_run_id: RUN_ID, p_event: event },
+                args: { p_run_id: RUN_ID, p_event: event, p_lease_token: TOKEN },
             },
         ]);
     });
 
-    it.each(["running", "succeeded", "failed", "cancelled"])(
+    it.each(["running", "paused", "succeeded", "failed", "cancelled"])(
         "returns %s as persisted",
         async (status) => {
             const { client } = createClient(ok(status));
             await expect(
-                appendWorkflowRunEvent(client, RUN_ID, event),
+                appendWorkflowRunEvent(client, RUN_ID, event, lease()),
             ).resolves.toBe(status);
         },
     );
@@ -210,12 +222,12 @@ describe("appendWorkflowRunEvent", () => {
     it.each<[string, unknown]>([
         ["a boolean", true],
         ["null", null],
-        ["an unknown status", "paused"],
+        ["an unknown status", "archived"],
         ["an array", ["running"]],
     ])("rejects %s as a result", async (_name, data) => {
         const { client } = createClient(ok(data));
         expect(
-            await kindOf(appendWorkflowRunEvent(client, RUN_ID, event)),
+            await kindOf(appendWorkflowRunEvent(client, RUN_ID, event, lease())),
         ).toBe("query_failed");
     });
 });
@@ -224,7 +236,15 @@ describe("SQLSTATE mapping", () => {
     const start = (client: WorkflowsSupabaseClient) =>
         startWorkflowRun(client, startParams);
     const append = (client: WorkflowsSupabaseClient) =>
-        appendWorkflowRunEvent(client, RUN_ID, event);
+        appendWorkflowRunEvent(client, RUN_ID, event, lease());
+    const claim = (client: WorkflowsSupabaseClient) =>
+        claimWorkflowRunExecution(client, RUN_ID, KEY);
+    const renew = (client: WorkflowsSupabaseClient) =>
+        renewWorkflowRunLease(client, RUN_ID, lease());
+    const pause = (client: WorkflowsSupabaseClient) =>
+        requestWorkflowRunPause(client, RUN_ID);
+    const decide = (client: WorkflowsSupabaseClient) =>
+        decideWorkflowRunApproval(client, RUN_ID, "ok", "approved");
     const cancel = (client: WorkflowsSupabaseClient) =>
         requestWorkflowRunCancel(client, RUN_ID);
     const interrupt = (client: WorkflowsSupabaseClient) =>
@@ -244,8 +264,8 @@ describe("SQLSTATE mapping", () => {
         ["start", start, "23505", "already_running"],
         ["start", start, "53400", "too_many_runs"],
         ["start", start, "54429", "rate_limited"],
-        // The code of the event-size limit is not the rate limit's.
-        ["start", start, "54000", "query_failed"],
+        // Too many approval nodes for the event limit of a run.
+        ["start", start, "54000", "limit_exceeded"],
         ["append", append, "54429", "query_failed"],
         ["start", start, "23514", "query_failed"],
         ["append", append, "28000", "unauthenticated"],
@@ -254,7 +274,30 @@ describe("SQLSTATE mapping", () => {
         ["append", append, "23514", "invalid_event"],
         ["append", append, "22023", "out_of_sequence"],
         ["append", append, "54000", "limit_exceeded"],
+        ["append", append, "55L01", "stale_lease"],
+        ["append", append, "54430", "budget_exhausted"],
+        ["append", append, "55006", "query_failed"],
         ["append", append, "23505", "query_failed"],
+        ["claim", claim, "28000", "unauthenticated"],
+        ["claim", claim, "P0002", "not_found"],
+        ["claim", claim, "55000", "run_ended"],
+        ["claim", claim, "55006", "lease_held"],
+        ["claim", claim, "54430", "budget_exhausted"],
+        ["claim", claim, "54000", "limit_exceeded"],
+        ["claim", claim, "55L01", "query_failed"],
+        ["renew", renew, "55L01", "stale_lease"],
+        ["renew", renew, "55000", "run_ended"],
+        ["renew", renew, "P0002", "not_found"],
+        ["renew", renew, "55006", "query_failed"],
+        ["pause", pause, "54430", "budget_exhausted"],
+        ["pause", pause, "54000", "limit_exceeded"],
+        ["pause", pause, "P0002", "not_found"],
+        ["pause", pause, "55L01", "query_failed"],
+        ["decide", decide, "55L02", "approval_not_waiting"],
+        ["decide", decide, "55L03", "approval_decided"],
+        ["decide", decide, "23514", "invalid_event"],
+        ["decide", decide, "P0002", "not_found"],
+        ["decide", decide, "55000", "query_failed"],
         ["cancel", cancel, "28000", "unauthenticated"],
         ["cancel", cancel, "P0002", "not_found"],
         ["cancel", cancel, "55000", "query_failed"],
@@ -330,7 +373,7 @@ describe("cancel and interrupt", () => {
 
     it("append rejects a malformed run ID before any call", async () => {
         const { client, rpcCalls } = createClient();
-        expect(await kindOf(appendWorkflowRunEvent(client, "x", event))).toBe(
+        expect(await kindOf(appendWorkflowRunEvent(client, "x", event, lease()))).toBe(
             "not_found",
         );
         expect(rpcCalls).toHaveLength(0);
@@ -347,6 +390,10 @@ const runRow = {
     error_code: null,
     error_message: null,
     cancel_requested_at: "2026-01-01T00:00:05.250+00:00",
+    pause_reason: null,
+    waiting_node_id: null,
+    approval_decision: null,
+    pause_requested_at: null,
     heartbeat_at: "2026-01-01T00:00:09.5+00:00",
     last_seq: 6,
     created_at: "2026-01-01T00:00:00+00:00",
@@ -367,6 +414,10 @@ describe("reads", () => {
             errorCode: null,
             errorMessage: null,
             cancelRequestedAt: "2026-01-01T00:00:05.250Z",
+            pauseReason: null,
+            waitingNodeId: null,
+            approvalDecision: null,
+            pauseRequestedAt: null,
             heartbeatAt: "2026-01-01T00:00:09.500Z",
             lastSeq: 6,
             createdAt: "2026-01-01T00:00:00.000Z",
@@ -401,29 +452,39 @@ describe("reads", () => {
         expect(snapshot?.definition).toBe(definition);
     });
 
-    it("map the cancel state", async () => {
+    it("map the control state", async () => {
         const { client } = createClient(
-            ok({ status: "running", cancel_requested_at: null }),
+            ok({
+                status: "running",
+                cancel_requested_at: null,
+                pause_requested_at: null,
+            }),
             ok({
                 status: "running",
                 cancel_requested_at: "2026-01-01T00:00:00+00:00",
+                pause_requested_at: "2026-01-01T00:00:01+00:00",
             }),
         );
         await expect(
-            getWorkflowRunCancelState(client, USER_ID, RUN_ID),
-        ).resolves.toEqual({ status: "running", cancelRequestedAt: null });
+            getWorkflowRunControlState(client, USER_ID, RUN_ID),
+        ).resolves.toEqual({
+            status: "running",
+            cancelRequestedAt: null,
+            pauseRequestedAt: null,
+        });
         await expect(
-            getWorkflowRunCancelState(client, USER_ID, RUN_ID),
+            getWorkflowRunControlState(client, USER_ID, RUN_ID),
         ).resolves.toEqual({
             status: "running",
             cancelRequestedAt: "2026-01-01T00:00:00.000Z",
+            pauseRequestedAt: "2026-01-01T00:00:01.000Z",
         });
     });
 
     it.each([
         ["getWorkflowRun", getWorkflowRun, "workflow_runs"],
         ["getWorkflowRunSnapshot", getWorkflowRunSnapshot, "workflow_runs"],
-        ["getWorkflowRunCancelState", getWorkflowRunCancelState, "workflow_runs"],
+        ["getWorkflowRunControlState", getWorkflowRunControlState, "workflow_runs"],
     ] as const)(
         "%s filters by the run and the user, with narrow columns",
         async (_name, read, table) => {
@@ -444,20 +505,29 @@ describe("reads", () => {
         const { client, queries } = createClient(ok(null), ok(null), ok(null));
         await getWorkflowRun(client, USER_ID, RUN_ID);
         await getWorkflowRunSnapshot(client, USER_ID, RUN_ID);
-        await getWorkflowRunCancelState(client, USER_ID, RUN_ID);
+        await getWorkflowRunControlState(client, USER_ID, RUN_ID);
         const columns = queries.map(
             (calls) => String(argsOf(calls, "select")[0][0]).split(","),
         );
         expect(columns[0]).not.toContain("definition");
         expect(columns[0]).not.toContain("input");
         expect(columns[1]).toEqual(expect.arrayContaining(["definition", "input"]));
-        expect(columns[2]).toEqual(["status", "cancel_requested_at"]);
+        expect(columns[2]).toEqual([
+            "status",
+            "cancel_requested_at",
+            "pause_requested_at",
+        ]);
+        // Never the lease, which only the database functions may touch.
+        for (const list of columns) {
+            expect(list).not.toContain("lease_token");
+            expect(list).not.toContain("lease_claim_key");
+        }
     });
 
     it.each([
         ["getWorkflowRun", getWorkflowRun],
         ["getWorkflowRunSnapshot", getWorkflowRunSnapshot],
-        ["getWorkflowRunCancelState", getWorkflowRunCancelState],
+        ["getWorkflowRunControlState", getWorkflowRunControlState],
     ] as const)("%s treats a malformed run ID as missing", async (_n, read) => {
         const { client, queries } = createClient();
         await expect(read(client, USER_ID, "x")).resolves.toBeNull();
@@ -465,7 +535,8 @@ describe("reads", () => {
     });
 
     it.each<[string, Record<string, unknown>]>([
-        ["an unknown status", { status: "paused" }],
+        ["an unknown status", { status: "archived" }],
+        ["an unknown pause reason", { pause_reason: "nap" }],
         ["a missing status", { status: undefined }],
         ["a bad timestamp", { heartbeat_at: "yesterday" }],
         ["a null heartbeat", { heartbeat_at: null }],
@@ -506,7 +577,7 @@ describe("reads", () => {
     it("rejects a malformed cancel state", async () => {
         const { client } = createClient(ok({ status: "running" }));
         expect(
-            await kindOf(getWorkflowRunCancelState(client, USER_ID, RUN_ID)),
+            await kindOf(getWorkflowRunControlState(client, USER_ID, RUN_ID)),
         ).toBe("query_failed");
     });
 
@@ -613,7 +684,7 @@ describe("listWorkflowRunEvents", () => {
         ]);
         expect(argsOf(calls, "gt")).toEqual([["seq", 2]]);
         expect(argsOf(calls, "order")).toEqual([["seq", { ascending: true }]]);
-        expect(argsOf(calls, "limit")).toEqual([[402]]);
+        expect(argsOf(calls, "limit")).toEqual([[448]]);
         expect(String(argsOf(calls, "select")[0][0])).not.toBe("*");
         expect(getUser).not.toHaveBeenCalled();
     });
@@ -671,5 +742,168 @@ describe("listWorkflowRunEvents", () => {
         expect(vi.mocked(console.error).mock.calls).toEqual([
             ["Workflow run events failed (code: malformed)."],
         ]);
+    });
+});
+
+describe("claimWorkflowRunExecution", () => {
+    const claimed = {
+        outcome: "claimed",
+        mode: "paused",
+        token: TOKEN,
+        last_event_seq: 7,
+        expires_at: "2026-01-01T00:06:00+00:00",
+        run_status: "running",
+    };
+
+    it("calls the function with the run and the caller's key", async () => {
+        const { client, rpcCalls } = createClient(ok([claimed]));
+        await claimWorkflowRunExecution(client, RUN_ID, KEY);
+        expect(rpcCalls).toEqual([
+            {
+                name: "claim_workflow_run_execution",
+                args: { p_run_id: RUN_ID, p_claim_key: KEY },
+            },
+        ]);
+    });
+
+    it.each(["start", "paused", "interrupted"] as const)(
+        "returns a lease for mode %s, and keeps its token out of every copy",
+        async (mode) => {
+            const { client } = createClient(ok([{ ...claimed, mode }]));
+            const claim = await claimWorkflowRunExecution(client, RUN_ID, KEY);
+
+            expect(claim).toMatchObject({ outcome: "claimed", mode, lastSeq: 7 });
+            if (claim.outcome !== "claimed") return;
+            expect(claim.lease.expiresAt).toBe("2026-01-01T00:06:00.000Z");
+            expect(WorkflowRunLease.tokenOf(claim.lease)).toBe(TOKEN);
+            for (const copy of [
+                JSON.stringify(claim),
+                inspect(claim, { depth: 6 }),
+                String(claim.lease),
+                `${claim.lease}`,
+            ]) {
+                expect(copy).not.toContain(TOKEN);
+            }
+        },
+    );
+
+    it.each(["approval_pending", "cancelled"] as const)(
+        "returns %s without a lease",
+        async (outcome) => {
+            const { client } = createClient(
+                ok([
+                    {
+                        outcome,
+                        mode: null,
+                        token: null,
+                        last_event_seq: 4,
+                        expires_at: null,
+                        run_status: outcome === "cancelled" ? "cancelled" : "paused",
+                    },
+                ]),
+            );
+            expect(await claimWorkflowRunExecution(client, RUN_ID, KEY)).toEqual({
+                outcome,
+                lastSeq: 4,
+            });
+        },
+    );
+
+    it.each<[string, unknown]>([
+        ["no row", []],
+        ["two rows", [claimed, claimed]],
+        ["a claim without a token", [{ ...claimed, token: null }]],
+        ["a claim without a mode", [{ ...claimed, mode: null }]],
+        ["a claim without an expiry", [{ ...claimed, expires_at: null }]],
+        ["an unknown mode", [{ ...claimed, mode: "later" }]],
+        ["an unknown outcome", [{ ...claimed, outcome: "maybe" }]],
+        ["a token that is not a UUID", [{ ...claimed, token: "abc" }]],
+        ["a lease on a pending approval", [{ ...claimed, outcome: "approval_pending" }]],
+        ["an extra column", [{ ...claimed, lease_claim_key: KEY }]],
+        ["a non-list", claimed],
+    ])("rejects %s", async (_name, data) => {
+        const { client } = createClient(ok(data));
+        expect(await kindOf(claimWorkflowRunExecution(client, RUN_ID, KEY))).toBe(
+            "query_failed",
+        );
+    });
+
+    it("rejects a bad run or key before any call", async () => {
+        const { client, rpcCalls } = createClient();
+        expect(await kindOf(claimWorkflowRunExecution(client, "x", KEY))).toBe("not_found");
+        expect(await kindOf(claimWorkflowRunExecution(client, RUN_ID, "x"))).toBe("other error");
+        expect(rpcCalls).toHaveLength(0);
+    });
+});
+
+describe("renewing, pausing and deciding", () => {
+    it("renew sends the token and records the new expiry on the lease", async () => {
+        const { client, rpcCalls } = createClient(ok("2026-01-01T00:12:00+00:00"));
+        const held = lease();
+        await renewWorkflowRunLease(client, RUN_ID, held);
+        expect(rpcCalls).toEqual([
+            {
+                name: "renew_workflow_run_lease",
+                args: { p_run_id: RUN_ID, p_lease_token: TOKEN },
+            },
+        ]);
+        expect(held.expiresAt).toBe("2026-01-01T00:12:00.000Z");
+    });
+
+    it("renew rejects an expiry it cannot read, and leaves the lease as it was", async () => {
+        const { client } = createClient(ok("soon"));
+        const held = lease();
+        expect(await kindOf(renewWorkflowRunLease(client, RUN_ID, held))).toBe("query_failed");
+        expect(held.expiresAt).toBe("2026-01-01T00:06:00.000Z");
+    });
+
+    it("pause asks by run ID only and returns the status", async () => {
+        const { client, rpcCalls } = createClient(ok("running"), ok("paused"));
+        expect(await requestWorkflowRunPause(client, RUN_ID)).toBe("running");
+        expect(await requestWorkflowRunPause(client, RUN_ID)).toBe("paused");
+        expect(rpcCalls[0]).toEqual({
+            name: "request_workflow_run_pause",
+            args: { p_run_id: RUN_ID },
+        });
+        expect(await kindOf(requestWorkflowRunPause(client, "x"))).toBe("not_found");
+    });
+
+    it("decide sends the node and the decision, and returns the recorded one", async () => {
+        const { client, rpcCalls } = createClient(ok("approved"), ok("rejected"));
+        expect(await decideWorkflowRunApproval(client, RUN_ID, "ok", "approved")).toBe("approved");
+        expect(await decideWorkflowRunApproval(client, RUN_ID, "ok", "rejected")).toBe("rejected");
+        expect(rpcCalls[0]).toEqual({
+            name: "decide_workflow_run_approval",
+            args: { p_run_id: RUN_ID, p_node_id: "ok", p_decision: "approved" },
+        });
+    });
+
+    it("decide rejects an answer that is not a decision", async () => {
+        const { client } = createClient(ok("maybe"));
+        expect(
+            await kindOf(decideWorkflowRunApproval(client, RUN_ID, "ok", "approved")),
+        ).toBe("query_failed");
+    });
+});
+
+describe("getActiveWorkflowRun", () => {
+    it("looks for a running or a paused run, and returns it", async () => {
+        const { client, queries } = createClient(
+            ok({ id: "w" }),
+            ok({
+                id: RUN_ID,
+                status: "paused",
+                workflow_revision: 2,
+                started_at: "2026-01-01T00:00:00+00:00",
+            }),
+        );
+        const workflowId = WORKFLOW_ID;
+        await expect(getActiveWorkflowRun(client, USER_ID, workflowId)).resolves.toEqual({
+            id: RUN_ID,
+            status: "paused",
+            workflowRevision: 2,
+            startedAt: "2026-01-01T00:00:00.000Z",
+        });
+        expect(argsOf(queries[1], "in")).toEqual([["status", ["running", "paused"]]]);
     });
 });

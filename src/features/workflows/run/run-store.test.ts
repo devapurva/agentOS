@@ -6,7 +6,10 @@ import {
     WORKFLOW_ID,
     events,
     nodeCompleted,
+    approvalDecided,
     nodeStarted,
+    nodeWaiting,
+    runPaused,
     runStarted,
     runSucceeded,
     runSummary,
@@ -58,6 +61,9 @@ function fakeApi() {
         get: vi.fn<RunApi["get"]>(),
         cancel: vi.fn<RunApi["cancel"]>(),
         recover: vi.fn<RunApi["recover"]>(),
+        pause: vi.fn<RunApi["pause"]>(),
+        decide: vi.fn<RunApi["decide"]>(),
+        resume: vi.fn<RunApi["resume"]>(),
     };
 }
 
@@ -948,5 +954,217 @@ describe("finding an active run", () => {
 
         expect(state().startFailure).toMatchObject({ code: "RATE_LIMITED" });
         expect(api.active).not.toHaveBeenCalled();
+    });
+});
+
+describe("pausing, approving and resuming", () => {
+    const toApproval = events(
+        runStarted("in", "ok", "out"),
+        nodeStarted("in"),
+        nodeCompleted("in", "hi"),
+        nodeStarted("ok", "hi"),
+        nodeWaiting("ok"),
+        runPaused("approval"),
+    );
+    const decided = events(
+        runStarted("in", "ok", "out"),
+        nodeStarted("in"),
+        nodeCompleted("in", "hi"),
+        nodeStarted("ok", "hi"),
+        nodeWaiting("ok"),
+        runPaused("approval"),
+        approvalDecided("ok", "rejected"),
+    );
+    const waiting = {
+        status: "paused" as const,
+        pauseReason: "approval" as const,
+        waitingNodeId: "ok",
+    };
+
+    async function watching(
+        run: Partial<RunSummary>,
+        held: typeof toApproval = toApproval,
+    ) {
+        const harness = setup({ storage: memoryStorage() });
+        harness.api.start.mockResolvedValue(ok({ runId: RUN_ID, status: "running" as const }, 202));
+        harness.api.get.mockResolvedValueOnce(snapshot(run, held));
+        await harness.state().start("hi");
+        await settle();
+        return harness;
+    }
+
+    it("stops polling once the run is paused, and polls again when it is continued", async () => {
+        const { api, state } = await watching(waiting);
+
+        // Not over, but nothing changes until someone acts.
+        expect(state().run?.status).toBe("paused");
+        expect(state().nodes.ok.status).toBe("waiting");
+        expect(vi.getTimerCount()).toBe(0);
+        const polls = api.get.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 5);
+        expect(api.get).toHaveBeenCalledTimes(polls);
+
+        api.resume.mockResolvedValue(ok({ status: "running" as const, approvalPending: false }, 202));
+        api.get.mockResolvedValue(snapshot({ status: "running" }, toApproval));
+        await state().continueRun();
+        await settle();
+
+        expect(api.resume).toHaveBeenCalledWith(WORKFLOW_ID, RUN_ID);
+        expect(state().notice).toEqual({ tone: "info", code: "resumed" });
+        expect(state().run?.status).toBe("running");
+        expect(vi.getTimerCount()).toBe(1);
+        state().dispose();
+    });
+
+    it("keeps a paused run from being replaced or cleared", async () => {
+        const { api, state } = await watching(waiting);
+
+        await state().start("again");
+        state().clear();
+
+        expect(api.start).toHaveBeenCalledTimes(1);
+        expect(state().runId).toBe(RUN_ID);
+    });
+
+    it("asks for a pause while running, and keeps following the run", async () => {
+        const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+        api.pause.mockResolvedValue(ok({ status: "running" as const, pauseRequested: true }, 202));
+        api.get.mockResolvedValue(
+            snapshot({ status: "running", pauseRequestedAt: "2026-01-01T00:00:03.000Z" }, toApproval.slice(0, 2)),
+        );
+
+        await state().pause();
+        await settle();
+
+        expect(api.pause).toHaveBeenCalledWith(WORKFLOW_ID, RUN_ID);
+        expect(state().notice).toEqual({ tone: "info", code: "pause_requested" });
+        expect(state().run?.pauseRequestedAt).not.toBeNull();
+        expect(vi.getTimerCount()).toBe(1);
+        state().dispose();
+    });
+
+    it("does not ask to pause a run that is not running", async () => {
+        const { api, state } = await watching(waiting);
+
+        await state().pause();
+
+        expect(api.pause).not.toHaveBeenCalled();
+    });
+
+    it("records a decision and then continues the run", async () => {
+        const { api, state } = await watching(waiting);
+        api.decide.mockResolvedValue(ok({ nodeId: "ok", decision: "approved" as const }));
+        api.resume.mockResolvedValue(ok({ status: "running" as const, approvalPending: false }, 202));
+        api.get.mockResolvedValue(snapshot({ status: "running" }, toApproval));
+
+        await state().decide("ok", "approved");
+        await settle();
+
+        expect(api.decide).toHaveBeenCalledWith(WORKFLOW_ID, RUN_ID, "ok", "approved");
+        expect(api.decide.mock.invocationCallOrder[0]).toBeLessThan(
+            api.resume.mock.invocationCallOrder[0],
+        );
+        expect(state().action).toBe("idle");
+        expect(state().notice).toEqual({ tone: "info", code: "resumed" });
+        state().dispose();
+    });
+
+    it("keeps a decision that was recorded when continuing fails, and lets it be continued again", async () => {
+        const { api, state } = await watching(waiting);
+        api.decide.mockResolvedValue(ok({ nodeId: "ok", decision: "rejected" as const }));
+        api.resume.mockResolvedValueOnce(network);
+        api.get.mockResolvedValue(
+            snapshot({ ...waiting, approvalDecision: "rejected" }, decided),
+        );
+
+        await state().decide("ok", "rejected");
+        await settle();
+
+        expect(state().notice).toEqual({ tone: "error", code: "resume_failed" });
+        expect(state().action).toBe("idle");
+        expect(state().run?.status).toBe("paused");
+
+        api.resume.mockResolvedValue(ok({ status: "running" as const, approvalPending: false }, 202));
+        await state().continueRun();
+        expect(api.decide).toHaveBeenCalledTimes(1);
+        expect(api.resume).toHaveBeenCalledTimes(2);
+        state().dispose();
+    });
+
+    it.each(["APPROVAL_ALREADY_DECIDED", "APPROVAL_NOT_WAITING"])(
+        "does not continue the run when the decision is refused as %s, and shows what is stored",
+        async (code) => {
+            const { api, state } = await watching(waiting);
+            api.decide.mockResolvedValue(problem(409, code));
+            api.get.mockResolvedValue(snapshot(waiting, toApproval));
+
+            await state().decide("ok", "approved");
+            await settle();
+
+            expect(api.resume).not.toHaveBeenCalled();
+            expect(state().notice).toEqual({ tone: "error", code: "decision_conflict" });
+            expect(api.get).toHaveBeenCalledTimes(2);
+        },
+    );
+
+    it("reports a decision that could not be sent without continuing", async () => {
+        const { api, state } = await watching(waiting);
+        api.decide.mockResolvedValue(network);
+
+        await state().decide("ok", "approved");
+
+        expect(api.resume).not.toHaveBeenCalled();
+        expect(state().notice).toEqual({ tone: "error", code: "decision_failed" });
+    });
+
+    it("says so when the server found the approval still undecided, or the run busy", async () => {
+        const { api, state } = await watching(waiting);
+        api.resume.mockResolvedValueOnce(ok({ status: "paused" as const, approvalPending: true }));
+        api.get.mockResolvedValue(snapshot(waiting, toApproval));
+        await state().continueRun();
+        expect(state().notice).toEqual({ tone: "info", code: "approval_pending" });
+
+        api.resume.mockResolvedValueOnce(problem(409, "RUN_BEING_EXECUTED"));
+        await state().continueRun();
+        expect(state().notice).toEqual({ tone: "info", code: "resume_busy" });
+    });
+
+    it("tells a cancelled paused run apart from one that had already finished", async () => {
+        const { api, state } = await watching(waiting);
+        api.cancel.mockResolvedValue(
+            ok({ status: "cancelled" as const, cancelRequested: false }),
+        );
+        api.get.mockResolvedValue(
+            snapshot({ status: "cancelled", errorCode: "RUN_CANCELLED" }, toApproval),
+        );
+
+        await state().cancel();
+        await settle();
+
+        expect(state().notice).toEqual({ tone: "info", code: "cancelled" });
+        expect(state().run?.status).toBe("cancelled");
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("finds a paused run that the browser lost track of", async () => {
+        const { api, state } = setup({ storage: memoryStorage() });
+        api.active.mockResolvedValue(
+            ok({
+                run: {
+                    runId: RUN_ID,
+                    status: "paused" as const,
+                    workflowRevision: 4,
+                    startedAt: "2026-01-01T00:00:00.000Z",
+                },
+            }),
+        );
+        api.get.mockResolvedValue(snapshot(waiting, toApproval));
+
+        expect(await state().discover()).toBe(true);
+        await settle();
+
+        expect(state().run?.status).toBe("paused");
+        expect(state().nodes.ok.status).toBe("waiting");
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

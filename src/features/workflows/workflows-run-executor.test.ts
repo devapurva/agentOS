@@ -32,10 +32,11 @@ import {
     type StartWorkflowExecutionResult,
     type WorkflowRunCompletion,
 } from "@/features/workflows/workflows-run-executor";
-import type {
-    WorkflowRunErrorKind,
-    WorkflowRunSnapshot,
-    WorkflowRunStatus,
+import {
+    WorkflowRunLease,
+    type WorkflowRunErrorKind,
+    type WorkflowRunSnapshot,
+    type WorkflowRunStatus,
 } from "@/features/workflows/workflows-runs-data";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
@@ -60,6 +61,9 @@ const db = vi.hoisted(() => {
         status: string;
         lastSeq: number;
         cancelRequestedAt: string | null;
+        pauseRequestedAt: string | null;
+        /** Who may write: the token of the last claim. */
+        token: string | null;
         events: unknown[];
     };
     const state = {
@@ -69,7 +73,11 @@ const db = vi.hoisted(() => {
             definition: unknown;
         },
         runs: [] as Run[],
-        calls: { append: 0, cancelState: 0, snapshot: 0, start: 0 },
+        calls: { append: 0, cancelState: 0, snapshot: 0, start: 0, claim: 0 },
+        claimFault: null as null | WorkflowRunErrorKind,
+        /** Leases presented with appends, in order. */
+        presented: [] as WorkflowRunLease[],
+        claimKeys: [] as string[],
         /** Faults, keyed by what to break. */
         failAppendAt: null as null | { seq: number; afterCommit: boolean },
         appendError: null as unknown,
@@ -148,18 +156,47 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
                 status: "running",
                 lastSeq: 0,
                 cancelRequestedAt: null,
+                pauseRequestedAt: null,
+                token: null,
                 events: [],
             };
             db.runs.push(run);
             db.afterStart?.();
             return { runId: run.id, status: "running", created: true };
         },
+        claimWorkflowRunExecution: async (
+            _supabase: unknown,
+            runId: string,
+            claimKey: string,
+        ) => {
+            db.calls.claim += 1;
+            db.claimKeys.push(claimKey);
+            if (db.claimFault) throw fail(db.claimFault);
+            const run = find(runId);
+            if (!run) throw fail("not_found");
+            if (run.status !== "running") throw fail("run_ended");
+            run.token = crypto.randomUUID();
+            return {
+                outcome: "claimed" as const,
+                mode: run.lastSeq === 0 ? ("start" as const) : ("interrupted" as const),
+                lease: new WorkflowRunLease(run.token, "2026-01-01T00:06:00.000Z"),
+                lastSeq: run.lastSeq,
+            };
+        },
+        renewWorkflowRunLease: async () => undefined,
+        listWorkflowRunEvents: async (
+            _supabase: unknown,
+            _userId: string,
+            runId: string,
+        ) => (find(runId)?.events ?? []) as WorkflowEvent[],
         appendWorkflowRunEvent: async (
             _supabase: unknown,
             runId: string,
             event: WorkflowEvent,
+            lease: WorkflowRunLease,
         ) => {
             db.calls.append += 1;
+            db.presented.push(lease);
             const fault = db.failAppendAt;
             if (fault && fault.seq === event.seq && !fault.afterCommit) {
                 throw db.appendError ?? fail("query_failed");
@@ -167,6 +204,9 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
             const run = find(runId);
             if (!run) throw fail("not_found");
             if (run.status !== "running") throw fail("run_ended");
+            if (WorkflowRunLease.tokenOf(lease) !== run.token) {
+                throw fail("stale_lease");
+            }
             if (event.seq !== run.lastSeq + 1) throw fail("out_of_sequence");
             run.events.push(structuredClone(event));
             run.lastSeq = event.seq;
@@ -206,7 +246,7 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
                   }
                 : null;
         },
-        getWorkflowRunCancelState: async (
+        getWorkflowRunControlState: async (
             _supabase: unknown,
             userId: string,
             runId: string,
@@ -218,6 +258,7 @@ vi.mock("@/features/workflows/workflows-runs-repository", async (original) => {
                 ? {
                       status: run.status as WorkflowRunStatus,
                       cancelRequestedAt: run.cancelRequestedAt,
+                      pauseRequestedAt: run.pauseRequestedAt,
                   }
                 : null;
         },
@@ -287,7 +328,10 @@ beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     db.workflow = { id: WORKFLOW_ID, revision: 1, definition: linear };
     db.runs = [];
-    db.calls = { append: 0, cancelState: 0, snapshot: 0, start: 0 };
+    db.calls = { append: 0, cancelState: 0, snapshot: 0, start: 0, claim: 0 };
+    db.claimFault = null;
+    db.presented = [];
+    db.claimKeys = [];
     db.failAppendAt = null;
     db.appendError = null;
     db.failSnapshot = null;
@@ -447,7 +491,9 @@ describe("a successful run", () => {
             { handlers: handlersWith(hold.handler) },
         )) as Started;
         await vi.advanceTimersByTimeAsync(20_000);
-        expect(db.calls.cancelState).toBe(10);
+        // Ten polls of the watcher, one every two seconds, and one check for a
+        // requested pause before each of the two nodes that started.
+        expect(db.calls.cancelState).toBe(10 + 2);
         hold.release();
         await started.completion;
 
@@ -466,7 +512,70 @@ describe("a successful run", () => {
 
     it("polls no more than needed: not at all for a quick run", async () => {
         await execute();
-        expect(db.calls.cancelState).toBe(0);
+        // Only the pause check before each of the four nodes: the watcher
+        // never had time to poll.
+        expect(db.calls.cancelState).toBe(4);
+    });
+});
+
+describe("the lease", () => {
+    it("claims the run before anything is written, and writes every event with that lease", async () => {
+        const { started, completion } = await execute();
+
+        expect(completion).toEqual({ status: "succeeded", runId: started.runId });
+        expect(db.calls.claim).toBe(1);
+        expect(db.claimKeys[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/);
+        expect(db.presented).toHaveLength(db.calls.append);
+        expect(new Set(db.presented).size).toBe(1);
+        // Nothing the executor reports or logs carries the token.
+        const token = WorkflowRunLease.tokenOf(db.presented[0]);
+        expect(JSON.stringify(completion)).not.toContain(token);
+        expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(token);
+    });
+
+    it("runs nothing when the claim is refused, and says why", async () => {
+        db.claimFault = "lease_held";
+        const agent = vi.fn(fakeHandlers().agent);
+        const { completion } = await execute({ handlers: handlersWith(agent) });
+
+        expect(completion).toMatchObject({
+            status: "persistence_failed",
+            stage: "claim",
+            cause: "lease_held",
+            lastConfirmedSeq: 0,
+        });
+        expect(agent).not.toHaveBeenCalled();
+        expect(db.calls.append).toBe(0);
+    });
+
+    it("asks again once with the same key when a claim got no answer, and then gives up", async () => {
+        db.claimFault = "query_failed";
+        const { completion } = await execute();
+
+        expect(completion).toMatchObject({ status: "persistence_failed", stage: "claim" });
+        expect(db.calls.claim).toBe(2);
+        expect(db.claimKeys[0]).toBe(db.claimKeys[1]);
+    });
+
+    it("stops writing as soon as the database says the lease is not its own", async () => {
+        const hold = gate();
+        const started = (await launch(
+            {},
+            { handlers: handlersWith(hold.handler) },
+        )) as Started;
+        await vi.advanceTimersByTimeAsync(0);
+        // Another executor claims the run.
+        stored().token = crypto.randomUUID();
+        const written = db.calls.append;
+        hold.release();
+
+        expect(await started.completion).toMatchObject({
+            status: "lease_lost",
+            runId: started.runId,
+        });
+        // One refused attempt, and nothing after it.
+        expect(db.calls.append).toBe(written + 1);
+        expect(stored().events).toHaveLength(written);
     });
 });
 

@@ -114,7 +114,9 @@ export async function preflightWorkflowRun(
         if (!workflow) return fail("not_found");
         if (workflow.revision !== expectedRevision) return fail("conflict");
 
-        const readiness = checkReadiness(workflow.definition);
+        const readiness = checkReadiness(workflow.definition, {
+            allowApprovals: true,
+        });
         if (!readiness.ready) {
             return { status: "not_ready", issues: readiness.issues };
         }

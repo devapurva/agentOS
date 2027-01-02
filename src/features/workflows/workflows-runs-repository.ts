@@ -12,14 +12,17 @@ import { z } from "zod";
 import { isUuid } from "@/features/executions/executions-data";
 import {
     workflowEventSchema,
+    type ApprovalDecision,
     type WorkflowEvent,
 } from "@/features/workflows/engine/events";
 import {
     WORKFLOW_RUN_MAX_EVENTS,
+    WorkflowRunLease,
     isWorkflowRunStatus,
     type StartedWorkflowRun,
     type WorkflowRun,
-    type WorkflowRunCancelState,
+    type WorkflowRunClaim,
+    type WorkflowRunControlState,
     type WorkflowRunErrorKind,
     type ActiveWorkflowRun,
     type WorkflowRunSnapshot,
@@ -39,7 +42,11 @@ export class WorkflowRunRepositoryError extends Error {
 
 type Operation =
     | "start"
+    | "claim"
     | "append"
+    | "renew"
+    | "pause"
+    | "decide"
     | "cancel"
     | "interrupt"
     | "load"
@@ -55,10 +62,21 @@ const sqlstateKinds: Record<
         P0002: "not_found",
         "55000": "stale_revision",
         "23505": "already_running",
-        // configuration_limit_exceeded: the per-user cap on running runs.
+        // configuration_limit_exceeded: the per-user cap on active runs.
         "53400": "too_many_runs",
         // The per-user rate limit on creating runs.
         "54429": "rate_limited",
+        // The workflow has more approval nodes than a run has room for.
+        "54000": "limit_exceeded",
+    },
+    claim: {
+        "28000": "unauthenticated",
+        P0002: "not_found",
+        "55000": "run_ended",
+        "23514": "invalid_event",
+        "54000": "limit_exceeded",
+        "55006": "lease_held",
+        "54430": "budget_exhausted",
     },
     append: {
         "28000": "unauthenticated",
@@ -67,6 +85,28 @@ const sqlstateKinds: Record<
         "23514": "invalid_event",
         "22023": "out_of_sequence",
         "54000": "limit_exceeded",
+        "55L01": "stale_lease",
+        "54430": "budget_exhausted",
+    },
+    renew: {
+        "28000": "unauthenticated",
+        P0002: "not_found",
+        "55000": "run_ended",
+        "55L01": "stale_lease",
+    },
+    pause: {
+        "28000": "unauthenticated",
+        P0002: "not_found",
+        "54000": "limit_exceeded",
+        "54430": "budget_exhausted",
+    },
+    decide: {
+        "28000": "unauthenticated",
+        P0002: "not_found",
+        "23514": "invalid_event",
+        "54000": "limit_exceeded",
+        "55L02": "approval_not_waiting",
+        "55L03": "approval_decided",
     },
     cancel: { "28000": "unauthenticated", P0002: "not_found" },
     interrupt: { "28000": "unauthenticated", P0002: "not_found" },
@@ -77,12 +117,17 @@ const messages: Record<WorkflowRunErrorKind, string> = {
     not_found: "The workflow run was not found.",
     stale_revision: "The workflow has changed.",
     already_running: "The workflow is already running.",
-    too_many_runs: "Too many workflow runs are running.",
+    too_many_runs: "Too many workflow runs are active.",
     rate_limited: "Too many workflow runs were started recently.",
     run_ended: "The workflow run has already ended.",
     out_of_sequence: "The run event is out of sequence.",
     invalid_event: "The run event was refused.",
     limit_exceeded: "The workflow run has too much event data.",
+    lease_held: "The workflow run is being executed.",
+    stale_lease: "The workflow run is no longer held by this executor.",
+    approval_not_waiting: "No approval is waiting here.",
+    approval_decided: "The approval has already been decided differently.",
+    budget_exhausted: "The workflow run has used all its pauses or recoveries.",
     query_failed: "The workflow run operation could not be completed.",
 };
 
@@ -149,6 +194,9 @@ const timestamp = z.string().transform((value, context) => {
 });
 const count = z.int().min(0);
 
+const pauseReason = z.enum(["manual", "approval"]);
+const approvalDecision = z.enum(["approved", "rejected"]);
+
 const startedRowSchema = z.strictObject({
     run_id: uuid,
     status,
@@ -169,6 +217,10 @@ const runRowSchema = z.strictObject({
     error_code: z.string().nullable(),
     error_message: z.string().nullable(),
     cancel_requested_at: timestamp.nullable(),
+    pause_reason: pauseReason.nullable(),
+    waiting_node_id: z.string().min(1).nullable(),
+    approval_decision: approvalDecision.nullable(),
+    pause_requested_at: timestamp.nullable(),
     heartbeat_at: timestamp,
     last_seq: count,
     created_at: timestamp,
@@ -186,9 +238,19 @@ const snapshotRowSchema = z.strictObject({
     last_seq: count,
 });
 
-const cancelRowSchema = z.strictObject({
+const controlRowSchema = z.strictObject({
     status,
     cancel_requested_at: timestamp.nullable(),
+    pause_requested_at: timestamp.nullable(),
+});
+
+const claimRowSchema = z.strictObject({
+    outcome: z.enum(["claimed", "approval_pending", "cancelled"]),
+    mode: z.enum(["start", "paused", "interrupted"]).nullable(),
+    token: uuid.nullable(),
+    last_event_seq: count,
+    expires_at: timestamp.nullable(),
+    run_status: status,
 });
 
 const eventRowSchema = z.strictObject({
@@ -208,11 +270,11 @@ const activeRowSchema = z.strictObject({
 });
 
 const RUN_COLUMNS =
-    "id,workflow_id,workflow_name,workflow_revision,status,outputs,error_code,error_message,cancel_requested_at,heartbeat_at,last_seq,created_at,started_at,completed_at";
+    "id,workflow_id,workflow_name,workflow_revision,status,outputs,error_code,error_message,cancel_requested_at,pause_reason,waiting_node_id,approval_decision,pause_requested_at,heartbeat_at,last_seq,created_at,started_at,completed_at";
 const SNAPSHOT_COLUMNS =
     "id,workflow_id,workflow_revision,definition,input,status,last_seq";
 const ACTIVE_COLUMNS = "id,status,workflow_revision,started_at";
-const CANCEL_COLUMNS = "status,cancel_requested_at";
+const CONTROL_COLUMNS = "status,cancel_requested_at,pause_requested_at";
 const EVENT_COLUMNS = "run_id,seq,type,node_id,payload,created_at";
 
 function parseRow<T>(
@@ -302,22 +364,135 @@ export async function startWorkflowRun(
 }
 
 /**
+ * Asks to execute a run: to start it, to continue a paused one or to recover
+ * one whose executor stopped. The outcome says what the caller may do, and
+ * only "claimed" carries a lease.
+ *
+ * claimKey makes a repeat of the same attempt safe: while the lease is live
+ * the database hands back the same lease to the same key, so an answer that
+ * was lost does not leave the run held until the lease expires. Use a new key
+ * for every new attempt.
+ */
+export async function claimWorkflowRunExecution(
+    supabase: WorkflowsSupabaseClient,
+    runId: string,
+    claimKey: string,
+): Promise<WorkflowRunClaim> {
+    if (!isUuid(runId)) throw fail("not_found");
+    if (!isUuid(claimKey)) {
+        throw new TypeError("The run could not be claimed: invalid claim key.");
+    }
+    const rows = await call<unknown>("claim", () =>
+        supabase.rpc("claim_workflow_run_execution", {
+            p_run_id: runId,
+            p_claim_key: claimKey,
+        }),
+    );
+    if (!Array.isArray(rows) || rows.length !== 1) throw malformed("claim");
+    const row = parseRow("claim", claimRowSchema, rows[0]);
+
+    if (row.outcome !== "claimed") {
+        // Nothing may be held, and the database says nothing is.
+        if (row.token !== null || row.mode !== null) throw malformed("claim");
+        return { outcome: row.outcome, lastSeq: row.last_event_seq };
+    }
+    if (row.token === null || row.mode === null || row.expires_at === null) {
+        throw malformed("claim");
+    }
+    return {
+        outcome: "claimed",
+        mode: row.mode,
+        lease: new WorkflowRunLease(row.token, row.expires_at),
+        lastSeq: row.last_event_seq,
+    };
+}
+
+/**
  * Stores the engine's next event and returns the run's status afterwards. A
- * terminal event ends the run in the same transaction.
+ * terminal event ends the run in the same transaction, and a pause leaves it
+ * paused. Only the holder of the run's current lease may write: anyone else
+ * gets stale_lease, and must stop. A successful write renews the lease.
  */
 export async function appendWorkflowRunEvent(
     supabase: WorkflowsSupabaseClient,
     runId: string,
     event: WorkflowEvent,
+    lease: WorkflowRunLease,
 ): Promise<WorkflowRunStatus> {
     if (!isUuid(runId)) throw fail("not_found");
     const data = await call<unknown>("append", () =>
         supabase.rpc("append_workflow_run_event", {
             p_run_id: runId,
             p_event: event,
+            p_lease_token: WorkflowRunLease.tokenOf(lease),
         }),
     );
     return parseStatus("append", data);
+}
+
+/**
+ * Extends the lease by the database's lease time and updates the lease's
+ * expiry. A token that is no longer the current one is refused, which is how
+ * an executor learns it has been replaced.
+ */
+export async function renewWorkflowRunLease(
+    supabase: WorkflowsSupabaseClient,
+    runId: string,
+    lease: WorkflowRunLease,
+): Promise<void> {
+    if (!isUuid(runId)) throw fail("not_found");
+    const data = await call<unknown>("renew", () =>
+        supabase.rpc("renew_workflow_run_lease", {
+            p_run_id: runId,
+            p_lease_token: WorkflowRunLease.tokenOf(lease),
+        }),
+    );
+    const expiresAt = timestamp.safeParse(data);
+    if (!expiresAt.success) throw malformed("renew");
+    lease.expiresAt = expiresAt.data;
+}
+
+/**
+ * Records that the user wants a running run to pause at its next node
+ * boundary. Returns the run's status: a run that is not running is left as it
+ * is, so anything but "running" means nothing was requested.
+ */
+export async function requestWorkflowRunPause(
+    supabase: WorkflowsSupabaseClient,
+    runId: string,
+): Promise<WorkflowRunStatus> {
+    if (!isUuid(runId)) throw fail("not_found");
+    const data = await call<unknown>("pause", () =>
+        supabase.rpc("request_workflow_run_pause", { p_run_id: runId }),
+    );
+    return parseStatus("pause", data);
+}
+
+/**
+ * Records the decision on the approval a paused run waits at, and returns it.
+ * The same decision again returns it; a different one is refused
+ * (approval_decided). The run stays paused: continuing it is a claim.
+ */
+export async function decideWorkflowRunApproval(
+    supabase: WorkflowsSupabaseClient,
+    runId: string,
+    nodeId: string,
+    decision: ApprovalDecision,
+): Promise<ApprovalDecision> {
+    if (!isUuid(runId)) throw fail("not_found");
+    if (typeof nodeId !== "string" || nodeId === "") {
+        throw new TypeError("The decision needs a node.");
+    }
+    const data = await call<unknown>("decide", () =>
+        supabase.rpc("decide_workflow_run_approval", {
+            p_run_id: runId,
+            p_node_id: nodeId,
+            p_decision: decision,
+        }),
+    );
+    const parsed = approvalDecision.safeParse(data);
+    if (!parsed.success) throw malformed("decide");
+    return parsed.data;
 }
 
 /** Records that the user wants the run to stop. Returns its status. */
@@ -372,6 +547,10 @@ export async function getWorkflowRun(
         errorCode: row.error_code,
         errorMessage: row.error_message,
         cancelRequestedAt: row.cancel_requested_at,
+        pauseReason: row.pause_reason,
+        waitingNodeId: row.waiting_node_id,
+        approvalDecision: row.approval_decision,
+        pauseRequestedAt: row.pause_requested_at,
         heartbeatAt: row.heartbeat_at,
         lastSeq: row.last_seq,
         createdAt: row.created_at,
@@ -381,8 +560,8 @@ export async function getWorkflowRun(
 }
 
 /**
- * The run of this workflow that is running, or null. A workflow has at most
- * one, which the database guarantees. Only what is needed to reconnect to it
+ * The run of this workflow that is active, meaning running or paused, or
+ * null. A workflow has at most one, which the database guarantees. Only what is needed to reconnect to it
  * is read: neither the definition nor the input. It throws not_found for a
  * workflow that is not the user's, so that nothing is learned about others.
  * Read only.
@@ -410,7 +589,7 @@ export async function getActiveWorkflowRun(
             .select(ACTIVE_COLUMNS)
             .eq("workflow_id", workflowId)
             .eq("user_id", userId)
-            .eq("status", "running")
+            .in("status", ["running", "paused"])
             .maybeSingle()
             .overrideTypes<unknown, { merge: false }>(),
     );
@@ -450,24 +629,28 @@ export async function getWorkflowRunSnapshot(
     };
 }
 
-/** Two columns, for polling whether the user has asked the run to stop. */
-export async function getWorkflowRunCancelState(
+/**
+ * The three columns an executor polls to see whether the user has asked the
+ * run to stop or to pause.
+ */
+export async function getWorkflowRunControlState(
     supabase: WorkflowsSupabaseClient,
     userId: string,
     runId: string,
-): Promise<WorkflowRunCancelState | null> {
+): Promise<WorkflowRunControlState | null> {
     const row = await readOne(
         "load",
         "workflow_runs",
-        CANCEL_COLUMNS,
+        CONTROL_COLUMNS,
         userId,
         runId,
-        cancelRowSchema,
+        controlRowSchema,
         supabase,
     );
     return row && {
         status: row.status as WorkflowRunStatus,
         cancelRequestedAt: row.cancel_requested_at,
+        pauseRequestedAt: row.pause_requested_at,
     };
 }
 

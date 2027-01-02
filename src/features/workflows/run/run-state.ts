@@ -10,10 +10,15 @@ import type {
 } from "@/features/workflows/run/run-data";
 import type { ConditionHandle } from "@/features/workflows/workflows-data";
 
-/** "interrupted": started, and the run ended without recording its end. */
+/**
+ * "waiting": an approval node that needs a decision, or has one that the run
+ * has not applied yet. "interrupted": started, and the run ended without
+ * recording its end.
+ */
 export type NodeRunStatus =
     | "pending"
     | "running"
+    | "waiting"
     | "succeeded"
     | "failed"
     | "skipped"
@@ -33,6 +38,8 @@ export type NodeRunView = {
     usage?: NodeUsage | null;
     error?: { code: string; message: string };
     skipReason?: "branch_not_taken" | "run_failed";
+    /** The decision recorded for an approval node. */
+    decision?: "approved" | "rejected";
     startedAt?: string;
     endedAt?: string;
 };
@@ -91,6 +98,12 @@ export function deriveNodeViews(
                 node.startedAt = event.timestamp;
                 break;
             }
+            case "node.waiting":
+                view(event.nodeId).status = "waiting";
+                break;
+            case "approval.decided":
+                view(event.nodeId).decision = event.payload.decision;
+                break;
             case "node.completed": {
                 const node = view(event.nodeId);
                 node.status = "succeeded";
@@ -119,9 +132,14 @@ export function deriveNodeViews(
         }
     }
 
-    // A recovered run records no event for the node it was in. The database
-    // says the run ended, so the node is not running, and it did not finish.
-    if (runStatus !== null && runStatus !== "running") {
+    // A run that ended records no event for the node it was in. The database
+    // says the run is over, so the node is not running, and it did not finish.
+    // A paused run is not over: it stopped at a boundary, or at an approval.
+    if (
+        runStatus !== null &&
+        runStatus !== "running" &&
+        runStatus !== "paused"
+    ) {
         for (const node of Object.values(views)) {
             if (node.status === "running") node.status = "interrupted";
         }

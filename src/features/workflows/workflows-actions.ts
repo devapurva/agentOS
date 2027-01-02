@@ -26,6 +26,9 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 const SIGNED_OUT_MESSAGE =
     "Your session has expired. Sign in again to continue.";
 
+const ACTIVE_RUNS_MESSAGE =
+    "This workflow can't be deleted while a run is in progress or paused. Open the workflow, stop or finish the run, then delete it.";
+
 function getFailureMessage(error: unknown, fallback: string) {
     return error instanceof WorkflowRepositoryError &&
         error.kind === "unauthenticated"
@@ -130,6 +133,12 @@ export async function deleteWorkflowAction(
         // Already gone is the outcome the user asked for, so it is a success.
         await deleteWorkflow(await createSupabaseServerClient(), parsed.data);
     } catch (error) {
+        if (
+            error instanceof WorkflowRepositoryError &&
+            error.kind === "has_active_runs"
+        ) {
+            return { status: "error", message: ACTIVE_RUNS_MESSAGE };
+        }
         return {
             status: "error",
             message: getFailureMessage(

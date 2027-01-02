@@ -12,6 +12,7 @@ import {
     type WorkflowEvent,
     type WorkflowRunStatus,
 } from "@/features/workflows/run/run-data";
+import type { ApprovalDecision } from "@/features/workflows/engine/events";
 import { isWorkflowRunStatus } from "@/features/workflows/workflows-runs-data";
 
 export type ApiResult<T> =
@@ -26,6 +27,16 @@ export type CancelOutcome = {
     cancelRequested: boolean;
 };
 export type RecoverOutcome = { status: WorkflowRunStatus; recovered: boolean };
+export type PauseOutcome = {
+    status: WorkflowRunStatus;
+    pauseRequested: boolean;
+};
+export type DecisionOutcome = { nodeId: string; decision: ApprovalDecision };
+/** approvalPending: nothing ran, because an approval has no decision. */
+export type ResumeOutcome = {
+    status: WorkflowRunStatus;
+    approvalPending: boolean;
+};
 
 /** Just enough of a running run to reconnect to it. */
 export type ActiveRun = {
@@ -60,6 +71,23 @@ export type RunApi = {
         workflowId: string,
         runId: string,
     ) => Promise<ApiResult<RecoverOutcome>>;
+    /** Asks a running run to pause at its next node boundary. */
+    pause: (
+        workflowId: string,
+        runId: string,
+    ) => Promise<ApiResult<PauseOutcome>>;
+    /** Records a decision. The run stays paused until it is resumed. */
+    decide: (
+        workflowId: string,
+        runId: string,
+        nodeId: string,
+        decision: ApprovalDecision,
+    ) => Promise<ApiResult<DecisionOutcome>>;
+    /** Continues a paused run, or recovers one whose executor stopped. */
+    resume: (
+        workflowId: string,
+        runId: string,
+    ) => Promise<ApiResult<ResumeOutcome>>;
 };
 
 type Fetch = typeof fetch;
@@ -90,7 +118,17 @@ function isRun(value: unknown): value is RunSummary {
         isStatus(value.status) &&
         typeof value.lastSeq === "number" &&
         typeof value.workflowRevision === "number" &&
-        typeof value.heartbeatAt === "string"
+        typeof value.heartbeatAt === "string" &&
+        (value.pauseReason === null ||
+            value.pauseReason === "manual" ||
+            value.pauseReason === "approval") &&
+        (value.waitingNodeId === null ||
+            typeof value.waitingNodeId === "string") &&
+        (value.approvalDecision === null ||
+            value.approvalDecision === "approved" ||
+            value.approvalDecision === "rejected") &&
+        (value.pauseRequestedAt === null ||
+            typeof value.pauseRequestedAt === "string")
     );
 }
 
@@ -215,6 +253,45 @@ export function createRunApi(fetchImpl: Fetch = (...args) => fetch(...args)): Ru
                 (data) =>
                     isStatus(data.status) && typeof data.recovered === "boolean"
                         ? { status: data.status, recovered: data.recovered }
+                        : null,
+            ),
+        pause: (workflowId, runId) =>
+            request(
+                `${runUrl(workflowId, runId)}/pause`,
+                { method: "POST" },
+                (data) =>
+                    isStatus(data.status) &&
+                    typeof data.pauseRequested === "boolean"
+                        ? {
+                              status: data.status,
+                              pauseRequested: data.pauseRequested,
+                          }
+                        : null,
+            ),
+        decide: (workflowId, runId, nodeId, decision) =>
+            request(
+                `${runUrl(workflowId, runId)}/approval`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ nodeId, decision }),
+                },
+                (data) =>
+                    typeof data.nodeId === "string" &&
+                    (data.decision === "approved" || data.decision === "rejected")
+                        ? { nodeId: data.nodeId, decision: data.decision }
+                        : null,
+            ),
+        resume: (workflowId, runId) =>
+            request(
+                `${runUrl(workflowId, runId)}/resume`,
+                { method: "POST" },
+                (data) =>
+                    isStatus(data.status)
+                        ? {
+                              status: data.status,
+                              approvalPending: data.approvalPending === true,
+                          }
                         : null,
             ),
     };

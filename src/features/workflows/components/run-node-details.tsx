@@ -139,6 +139,13 @@ export function RunNodeDetails({
                         {view.branch && (
                             <Fact label="Branch taken">{view.branch}</Fact>
                         )}
+                        {view.decision && (
+                            <Fact label="Decision">
+                                {view.decision === "approved"
+                                    ? "Approved"
+                                    : "Rejected"}
+                            </Fact>
+                        )}
                         {view.skipReason && (
                             <Fact label="Skipped">{skipText[view.skipReason]}</Fact>
                         )}
@@ -155,6 +162,13 @@ export function RunNodeDetails({
                             </Fact>
                         )}
                     </dl>
+                    {view.status === "waiting" && (
+                        <p className="text-xs text-amber-700 dark:text-amber-400">
+                            {view.decision
+                                ? "A decision is recorded. The run applies it when it continues."
+                                : "This step needs an approval before the run can go on."}
+                        </p>
+                    )}
                     {view.status === "interrupted" && (
                         <p className="text-xs text-amber-700 dark:text-amber-400">
                             This node started, and the run ended before it

@@ -55,6 +55,22 @@ export const nodeSkipped = (
     nodeId: string,
     reason: "branch_not_taken" | "run_failed" = "run_failed",
 ): Draft => ({ type: "node.skipped", nodeId, payload: { reason } });
+export const nodeWaiting = (nodeId: string): Draft => ({
+    type: "node.waiting",
+    nodeId,
+    payload: {},
+});
+export const approvalDecided = (
+    nodeId: string,
+    decision: "approved" | "rejected",
+): Draft => ({ type: "approval.decided", nodeId, payload: { decision } });
+export const runPaused = (reason: "manual" | "approval" = "manual"): Draft => ({
+    type: "run.paused",
+    payload: { reason },
+});
+export const runResumed = (
+    reason: "paused" | "interrupted" = "paused",
+): Draft => ({ type: "run.resumed", payload: { reason } });
 export const runSucceeded = (): Draft => ({
     type: "run.succeeded",
     payload: { outputs: [{ nodeId: "out", output: "done" }] },
@@ -75,6 +91,10 @@ export function runSummary(override: Partial<RunSummary> = {}): RunSummary {
         errorCode: null,
         errorMessage: null,
         cancelRequestedAt: null,
+        pauseReason: null,
+        waitingNodeId: null,
+        approvalDecision: null,
+        pauseRequestedAt: null,
         heartbeatAt: at(1),
         lastSeq: 0,
         createdAt: at(0),

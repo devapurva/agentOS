@@ -9,6 +9,12 @@ import type { WorkflowsSupabaseClient } from "@/features/workflows/workflows-rep
 
 type Transaction = Parameters<Parameters<PGlite["transaction"]>[0]>[0];
 
+/** Functions that return a table, which the Data API answers with a list. */
+const tableFunctions = new Set([
+    "start_workflow_run",
+    "claim_workflow_run_execution",
+]);
+
 export function createClientFactory(db: PGlite) {
     /** What PostgREST answers with: data or an error carrying the SQLSTATE. */
     async function respond(
@@ -102,7 +108,7 @@ export function createClientFactory(db: PGlite) {
                 );
                 // A function that returns a table comes back as a list of rows.
                 const sql =
-                    name === "start_workflow_run"
+                    tableFunctions.has(name)
                         ? `select coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) as data
                            from public.${name}(${call}) t`
                         : `select to_jsonb(public.${name}(${call})) as data`;
