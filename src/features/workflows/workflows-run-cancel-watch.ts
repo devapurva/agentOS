@@ -18,9 +18,11 @@ export type CancellationWatch = {
 
 /**
  * Checks the run every intervalMs, starting one interval from now, and never
- * has two checks under way. It stops when the user has asked for the run to
- * stop (after aborting the controller), when the run has ended or is gone,
- * when the controller is aborted by anything else, and when disposed.
+ * has two checks under way. It aborts the controller and stops when the user
+ * has asked for the run to stop, when the run is already cancelled (which the
+ * database does at once when no live lease holds it) or is gone. It only
+ * stops when the run has succeeded, failed or paused, when the controller is
+ * aborted by anything else, and when disposed.
  *
  * A failed check is only skipped: the repository has already logged it, and
  * the next interval tries again. The user ID comes from the caller, which
@@ -65,9 +67,15 @@ export function watchRunCancellation({
                 userId,
                 runId,
             );
-            // A run that cannot be read any more has nothing left to stop.
             ended = state === null || state.status !== "running";
-            cancelRequested = !ended && state?.cancelRequestedAt != null;
+            // A run cancelled or gone while this executor still works (the
+            // database cancels at once when the lease has expired, recording no
+            // request the executor could see) must stop its local work too. A
+            // run that succeeded or failed has nothing left to stop.
+            cancelRequested =
+                state === null ||
+                state.status === "cancelled" ||
+                (!ended && state.cancelRequestedAt != null);
         } catch {
             // Transient: try again at the next interval.
         }

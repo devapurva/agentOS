@@ -12,8 +12,8 @@ import type { ConditionHandle } from "@/features/workflows/workflows-data";
 
 /**
  * "waiting": an approval node that needs a decision, or has one that the run
- * has not applied yet. "interrupted": started, and the run ended without
- * recording its end.
+ * has not applied yet. "interrupted": started or waiting, and the run ended
+ * without recording its end.
  */
 export type NodeRunStatus =
     | "pending"
@@ -132,16 +132,20 @@ export function deriveNodeViews(
         }
     }
 
-    // A run that ended records no event for the node it was in. The database
-    // says the run is over, so the node is not running, and it did not finish.
-    // A paused run is not over: it stopped at a boundary, or at an approval.
+    // A run that ended records no event for the node it was in: not for a node
+    // that was running, nor for an approval that was waiting when the run was
+    // cancelled or failed. The database says the run is over, so the node is
+    // not running or waiting, and it did not finish. A paused run is not over:
+    // it stopped at a boundary, or at an approval.
     if (
         runStatus !== null &&
         runStatus !== "running" &&
         runStatus !== "paused"
     ) {
         for (const node of Object.values(views)) {
-            if (node.status === "running") node.status = "interrupted";
+            if (node.status === "running" || node.status === "waiting") {
+                node.status = "interrupted";
+            }
         }
     }
     return views;

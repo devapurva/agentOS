@@ -53,11 +53,18 @@ export type NoticeCode =
     | "pause_requested"
     | "pause_failed"
     | "pause_not_running"
+    | "pause_not_recorded"
+    | "already_paused"
+    | "pause_budget_exhausted"
+    | "pause_limit_exceeded"
     | "decision_failed"
     | "decision_conflict"
+    | "decision_limit_exceeded"
     | "resumed"
     | "resume_failed"
     | "resume_busy"
+    | "resume_budget_exhausted"
+    | "resume_limit_exceeded"
     | "approval_pending"
     | "recovered"
     | "recovery_refused"
@@ -338,16 +345,19 @@ export function createRunStore({
             if (mine !== generation) return;
 
             if (result.kind !== "ok") {
-                const busy =
-                    result.kind === "problem" &&
-                    result.problem.code === "RUN_BEING_EXECUTED";
-                set({
-                    action: "idle",
-                    notice: {
-                        tone: busy ? "info" : "error",
-                        code: busy ? "resume_busy" : "resume_failed",
-                    },
-                });
+                const code =
+                    result.kind === "problem" ? result.problem.code : null;
+                // Budget and size refusals do not pass by themselves: a retry
+                // would be refused again, so they are not offered as one.
+                const notice: RunNotice =
+                    code === "RUN_BEING_EXECUTED"
+                        ? { tone: "info", code: "resume_busy" }
+                        : code === "RUN_BUDGET_EXHAUSTED"
+                          ? { tone: "error", code: "resume_budget_exhausted" }
+                          : code === "RUN_LIMIT_EXCEEDED"
+                            ? { tone: "error", code: "resume_limit_exceeded" }
+                            : { tone: "error", code: "resume_failed" };
+                set({ action: "idle", notice });
                 get().refresh();
                 return;
             }
@@ -507,20 +517,33 @@ export function createRunStore({
                 if (mine !== generation) return;
 
                 if (result.kind !== "ok") {
+                    const code =
+                        result.kind === "problem" ? result.problem.code : null;
                     set({
                         action: "idle",
-                        notice: { tone: "error", code: "pause_failed" },
+                        notice: {
+                            tone: "error",
+                            code:
+                                code === "RUN_BUDGET_EXHAUSTED"
+                                    ? "pause_budget_exhausted"
+                                    : code === "RUN_LIMIT_EXCEEDED"
+                                      ? "pause_limit_exceeded"
+                                      : "pause_failed",
+                        },
                     });
                     return;
                 }
                 set({
                     action: "idle",
-                    notice: {
-                        tone: "info",
-                        code: result.value.pauseRequested
-                            ? "pause_requested"
-                            : "pause_not_running",
-                    },
+                    notice: result.value.pauseRequested
+                        ? { tone: "info", code: "pause_requested" }
+                        : // Still running and not recorded: a stop is on record.
+                          result.value.status === "running"
+                          ? { tone: "info", code: "pause_not_recorded" }
+                          : // The request was carried out before it was read back.
+                            result.value.status === "paused"
+                            ? { tone: "info", code: "already_paused" }
+                            : { tone: "info", code: "pause_not_running" },
                 });
                 get().refresh();
             },
@@ -545,13 +568,18 @@ export function createRunStore({
                         decided.kind === "problem" &&
                         (decided.problem.code === "APPROVAL_ALREADY_DECIDED" ||
                             decided.problem.code === "APPROVAL_NOT_WAITING");
+                    const full =
+                        decided.kind === "problem" &&
+                        decided.problem.code === "RUN_LIMIT_EXCEEDED";
                     set({
                         action: "idle",
                         notice: {
                             tone: "error",
                             code: conflict
                                 ? "decision_conflict"
-                                : "decision_failed",
+                                : full
+                                  ? "decision_limit_exceeded"
+                                  : "decision_failed",
                         },
                     });
                     // What is stored is the truth, whatever this page thought.

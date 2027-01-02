@@ -1634,6 +1634,29 @@ describe("the executor recovers and is fenced against the real database", () => 
         expect(await readRun(run.runId)).toMatchObject({ status: "running", last_seq: stored });
     });
 
+    it("stops a live executor when the run is cancelled at once after its lease expired", async () => {
+        const hold = gate();
+        const run = await started(await newWorkflow(), {
+            handlers: handlersWith(hold.agent),
+            cancelPollIntervalMs: 20,
+        });
+        await vi.waitFor(() => expect(hold.called()).toBe(true));
+        const stored = await countEvents(run.runId);
+
+        // Nobody holds a live lease, so the database cancels without a request
+        // the executor could see.
+        await silentFor(run.runId, "1 minute");
+        expect(await requestWorkflowRunCancel(owner, run.runId)).toBe("cancelled");
+
+        // The agent is never released: the watcher is what stops the executor.
+        expect(await run.completion).toMatchObject({
+            status: "persistence_failed",
+            cause: "run_ended",
+        });
+        expect(await countEvents(run.runId)).toBe(stored);
+        expect(await readRun(run.runId)).toMatchObject({ status: "cancelled" });
+    });
+
     it("notices a lost lease while a node is still working", async () => {
         const hold = gate();
         const run = await started(await newWorkflow(), {

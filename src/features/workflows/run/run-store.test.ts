@@ -1129,6 +1129,84 @@ describe("pausing, approving and resuming", () => {
         expect(state().notice).toEqual({ tone: "info", code: "resume_busy" });
     });
 
+    it.each([
+        ["RUN_BUDGET_EXHAUSTED", "resume_budget_exhausted"],
+        ["RUN_LIMIT_EXCEEDED", "resume_limit_exceeded"],
+    ])(
+        "says a refusal of %s cannot be retried when continuing a run",
+        async (code, notice) => {
+            const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+            api.resume.mockResolvedValueOnce(problem(409, code));
+            api.get.mockResolvedValue(snapshot({ status: "running" }, toApproval.slice(0, 2)));
+
+            await state().continueRun();
+
+            expect(state().notice).toEqual({ tone: "error", code: notice });
+            expect(state().action).toBe("idle");
+            state().dispose();
+        },
+    );
+
+    it.each([
+        ["RUN_BUDGET_EXHAUSTED", "pause_budget_exhausted"],
+        ["RUN_LIMIT_EXCEEDED", "pause_limit_exceeded"],
+        ["INTERNAL_ERROR", "pause_failed"],
+    ])("reports a pause refused as %s as %s", async (code, notice) => {
+        const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+        api.pause.mockResolvedValue(problem(code === "INTERNAL_ERROR" ? 500 : 409, code));
+
+        await state().pause();
+
+        expect(state().notice).toEqual({ tone: "error", code: notice });
+        state().dispose();
+    });
+
+    it("does not say a pause was requested when a stop was already on record", async () => {
+        const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+        api.pause.mockResolvedValue(ok({ status: "running" as const, pauseRequested: false }));
+        api.get.mockResolvedValue(snapshot({ status: "running" }, toApproval.slice(0, 2)));
+
+        await state().pause();
+
+        expect(state().notice).toEqual({ tone: "info", code: "pause_not_recorded" });
+        state().dispose();
+    });
+
+    it("says the run is already paused when the pause was carried out before the answer", async () => {
+        const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+        api.pause.mockResolvedValue(ok({ status: "paused" as const, pauseRequested: false }));
+        api.get.mockResolvedValue(snapshot({ status: "paused", pauseReason: "manual" }, toApproval.slice(0, 2)));
+
+        await state().pause();
+
+        expect(state().notice).toEqual({ tone: "info", code: "already_paused" });
+        state().dispose();
+    });
+
+    it.each(["succeeded", "failed", "cancelled"] as const)(
+        "still says the run is not running when it is %s",
+        async (status) => {
+            const { api, state } = await watching({ status: "running" }, toApproval.slice(0, 2));
+            api.pause.mockResolvedValue(ok({ status, pauseRequested: false }));
+            api.get.mockResolvedValue(snapshot({ status }, toApproval.slice(0, 2)));
+
+            await state().pause();
+
+            expect(state().notice).toEqual({ tone: "info", code: "pause_not_running" });
+            state().dispose();
+        },
+    );
+
+    it("says a decision the run has no room to record cannot be retried", async () => {
+        const { api, state } = await watching(waiting);
+        api.decide.mockResolvedValue(problem(409, "RUN_LIMIT_EXCEEDED"));
+
+        await state().decide("ok", "approved");
+
+        expect(api.resume).not.toHaveBeenCalled();
+        expect(state().notice).toEqual({ tone: "error", code: "decision_limit_exceeded" });
+    });
+
     it("tells a cancelled paused run apart from one that had already finished", async () => {
         const { api, state } = await watching(waiting);
         api.cancel.mockResolvedValue(

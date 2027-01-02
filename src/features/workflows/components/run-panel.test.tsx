@@ -291,3 +291,32 @@ describe("RunPanel: a run that has ended", () => {
         expect(button(html, "Approve")).toBeUndefined();
     });
 });
+
+describe("RunPanel: notices for refusals that a retry cannot fix", () => {
+    it.each([
+        ["resume_budget_exhausted", "used all the recoveries it is allowed"],
+        ["resume_limit_exceeded", "too much recorded data to continue"],
+        ["pause_budget_exhausted", "used all the pauses it is allowed"],
+        ["pause_limit_exceeded", "too much recorded data to make room for a pause"],
+        ["decision_limit_exceeded", "too much recorded data to record the decision"],
+        ["pause_not_recorded", "a stop was already requested"],
+    ] as const)("shows %s without advising a retry", (code, text) => {
+        const html = panel({ status: "running" }, toApproval.slice(0, 2), {
+            notice: { tone: "error", code },
+        });
+
+        expect(html.toLowerCase()).toContain(text.toLowerCase());
+        expect(html).not.toMatch(/Try again/);
+    });
+});
+
+describe("RunPanel: the notice for a pause that was already carried out", () => {
+    it("says the run is already paused, not that it is not running", () => {
+        const html = panel({ status: "running" }, toApproval.slice(0, 2), {
+            notice: { tone: "info", code: "already_paused" },
+        });
+
+        expect(html).toContain("The run is already paused.");
+        expect(html).not.toContain("not running");
+    });
+});

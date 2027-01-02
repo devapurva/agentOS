@@ -1265,6 +1265,55 @@ describe("pausing, approving and resuming a run", () => {
             });
         });
 
+        it("does not claim a pause was recorded when a stop was already requested", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            expect((await cancel(workflowId, runId)).response.status).toBe(202);
+
+            const { response, json } = await pause(workflowId, runId);
+
+            expect(response.status).toBe(200);
+            expect(json.data).toEqual({ runId, status: "running", pauseRequested: false });
+            expect((await row(runId)).pause_requested_at).toBeNull();
+        });
+
+        it("answers a repeated request as recorded: 202", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            await pause(workflowId, runId);
+
+            const again = await pause(workflowId, runId);
+
+            expect(again.response.status).toBe(202);
+            expect(again.json.data).toEqual({ runId, status: "running", pauseRequested: true });
+        });
+
+        it("answers 409 RUN_BUDGET_EXHAUSTED when the run has used all its pauses", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            await db.query("update public.workflow_runs set pause_count = 10 where id = $1", [runId]);
+
+            const { response, json } = await pause(workflowId, runId);
+
+            expect(response.status).toBe(409);
+            expect(json.error?.code).toBe("RUN_BUDGET_EXHAUSTED");
+            expect((await row(runId)).pause_requested_at).toBeNull();
+        });
+
+        it("answers 409 RUN_LIMIT_EXCEEDED when there is no room to pause", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            await db.query(
+                "update public.workflow_runs set event_bytes = 25000000 where id = $1",
+                [runId],
+            );
+
+            const { response, json } = await pause(workflowId, runId);
+
+            expect(response.status).toBe(409);
+            expect(json.error?.code).toBe("RUN_LIMIT_EXCEEDED");
+        });
+
         it("answers 404 for a run that is not the caller's or does not belong here", async () => {
             const workflowId = await newWorkflow();
             const runId = await strandedRun(workflowId);
@@ -1380,6 +1429,19 @@ describe("pausing, approving and resuming a run", () => {
 
             expect(response.status).toBe(409);
             expect(json.error?.code).toBe("RUN_BEING_EXECUTED");
+            expect(mocks.afterCallbacks).toHaveLength(0);
+        });
+
+        it("answers 409 RUN_BUDGET_EXHAUSTED when the run has used all its recoveries", async () => {
+            const workflowId = await newWorkflow();
+            const runId = await strandedRun(workflowId);
+            await goStale(runId, "1 minute");
+            await db.query("update public.workflow_runs set recovery_count = 3 where id = $1", [runId]);
+
+            const { response, json } = await resume(workflowId, runId);
+
+            expect(response.status).toBe(409);
+            expect(json.error?.code).toBe("RUN_BUDGET_EXHAUSTED");
             expect(mocks.afterCallbacks).toHaveLength(0);
         });
 

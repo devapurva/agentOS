@@ -237,6 +237,40 @@ describe("a paused run", () => {
         expect(views.out.status).toBe("pending");
     });
 
+    it.each(["cancelled", "failed"] as const)(
+        "does not leave a waiting approval waiting once the run is %s",
+        (status) => {
+            const views = deriveNodeViews(toApproval, status);
+
+            expect(views.ok).toMatchObject({ status: "interrupted", input: "hi" });
+            expect(views.in.status).toBe("succeeded");
+            expect(views.out.status).toBe("pending");
+        },
+    );
+
+    it("also ends a waiting approval that holds a decision when the run ends", () => {
+        const decided = events(
+            runStarted("in", "ok", "out"),
+            nodeStarted("in"),
+            nodeCompleted("in", "hi"),
+            nodeStarted("ok", "hi"),
+            nodeWaiting("ok"),
+            runPaused("approval"),
+            approvalDecided("ok", "approved"),
+        );
+        const views = deriveNodeViews(decided, "cancelled");
+        expect(views.ok).toMatchObject({
+            status: "interrupted",
+            decision: "approved",
+        });
+    });
+
+    it("keeps a waiting approval waiting while the run is running or paused", () => {
+        expect(deriveNodeViews(toApproval, "running").ok.status).toBe("waiting");
+        expect(deriveNodeViews(toApproval, "paused").ok.status).toBe("waiting");
+        expect(deriveNodeViews(toApproval, null).ok.status).toBe("waiting");
+    });
+
     it("keeps a recorded decision on the node until the run applies it", () => {
         const decided = events(
             runStarted("in", "ok", "out"),

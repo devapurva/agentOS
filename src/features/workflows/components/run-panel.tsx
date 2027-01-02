@@ -47,7 +47,16 @@ const noticeText: Record<NoticeCode, string> = {
         "Pause requested. The run pauses before its next step; a step that is already working finishes first.",
     pause_failed: "The pause request could not be sent. Try again.",
     pause_not_running: "The run is not running, so there is nothing to pause.",
+    already_paused: "The run is already paused.",
+    pause_not_recorded:
+        "A stop was already requested, so the pause was not recorded. The run will end instead.",
+    pause_budget_exhausted:
+        "This run has used all the pauses it is allowed, so it can't be paused again. It keeps running; you can stop it.",
+    pause_limit_exceeded:
+        "This run has too much recorded data to make room for a pause. It keeps running; you can stop it.",
     decision_failed: "The decision could not be recorded. Try again.",
+    decision_limit_exceeded:
+        "This run has too much recorded data to record the decision, and retrying will not change that. You can stop the run.",
     decision_conflict:
         "That approval has already been decided, or is no longer waiting. The run is shown as it is now.",
     resumed: "The run is continuing.",
@@ -55,6 +64,10 @@ const noticeText: Record<NoticeCode, string> = {
         "The run could not be continued. Its state is unchanged. Try again.",
     resume_busy:
         "The run is still being worked on, so it was not continued. Try again if it stops making progress.",
+    resume_budget_exhausted:
+        "This run has used all the recoveries it is allowed, so it can't be continued again. You can stop it, or mark it interrupted once the server has seen no progress for long enough.",
+    resume_limit_exceeded:
+        "This run has too much recorded data to continue, and retrying will not change that. You can stop it, or mark it interrupted once the server has seen no progress for long enough.",
     approval_pending: "The run is still waiting for an approval.",
     already_finished: "The run had already finished.",
     recovered:

@@ -3,9 +3,9 @@
 -- The engine can now stop a run at a node boundary or at an approval node,
 -- and continue it later from its stored history. This migration gives the
 -- database what that needs. Nothing here executes a workflow, and
--- WORKFLOW_EXECUTION_ENABLED stays off: the TypeScript repository and
--- executor still call the functions of the previous migrations and are
--- replaced in the next stage.
+-- WORKFLOW_EXECUTION_ENABLED stays off. The TypeScript repository, executor
+-- and API call the functions defined here; the old two-argument
+-- append_workflow_run_event is dropped below.
 --
 -- Clients still only read. Every write goes through a SECURITY DEFINER
 -- function that checks ownership against auth.uid() itself, as before.

@@ -35,6 +35,7 @@ import {
     getActiveWorkflowRun,
     decideWorkflowRunApproval,
     getWorkflowRun,
+    getWorkflowRunControlState,
     listWorkflowRunEvents,
     markWorkflowRunInterrupted,
     requestWorkflowRunCancel,
@@ -431,8 +432,10 @@ export async function recoverRunHandler(
 
 /**
  * Asks a running run to pause at its next node boundary. Like a cancel, it is
- * a request that has been accepted and not yet carried out; a run that is not
- * running is left as it is.
+ * a request that has been accepted and not yet carried out. A run that is not
+ * running is left as it is, and so is one whose stop has been requested: the
+ * database records no pause for it. Whether a request is on record is read
+ * back, so 202 and pauseRequested: true are only ever sent for one that is.
  */
 export async function pauseRunHandler(
     _request: Request,
@@ -446,9 +449,27 @@ export async function pauseRunHandler(
         const run = await loadOwnedRun(auth.supabase, auth.userId, id, runId);
         if (!run) return notFound();
         const status = await requestWorkflowRunPause(auth.supabase, runId);
-        return status === "running"
+        if (status !== "running") {
+            return respond(200, { runId, status, pauseRequested: false });
+        }
+        const state = await getWorkflowRunControlState(
+            auth.supabase,
+            auth.userId,
+            runId,
+        );
+        // Not recorded: a stop was already requested, or the run has moved on.
+        const recorded =
+            state !== null &&
+            state.status === "running" &&
+            state.cancelRequestedAt === null &&
+            state.pauseRequestedAt !== null;
+        return recorded
             ? respond(202, { runId, status, pauseRequested: true })
-            : respond(200, { runId, status, pauseRequested: false });
+            : respond(200, {
+                  runId,
+                  status: state?.status ?? status,
+                  pauseRequested: false,
+              });
     } catch (error) {
         return failed("pause", error);
     }

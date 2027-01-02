@@ -198,7 +198,7 @@ describe("a run that has paused", () => {
 });
 
 describe("a run that has ended", () => {
-    it.each(["succeeded", "failed", "cancelled"] as const)(
+    it.each(["succeeded", "failed"] as const)(
         "stops polling when it is %s, without aborting",
         async (status) => {
             // Even with a request on record, a finished run has nothing to stop.
@@ -214,14 +214,51 @@ describe("a run that has ended", () => {
             expect(controller.signal.aborted).toBe(false);
         },
     );
+});
 
-    it("stops polling when the run can no longer be read", async () => {
+describe("a run cancelled or gone while the executor is alive", () => {
+    it.each([
+        ["with no request on record (lease had expired)", null],
+        ["with a request on record", "2026-01-01T00:00:00.000Z"],
+    ] as const)(
+        "aborts as a cancellation when the run is cancelled, %s",
+        async (_name, requestedAt) => {
+            read.mockResolvedValue({
+                status: "cancelled",
+                cancelRequestedAt: requestedAt,
+                pauseRequestedAt: null,
+            });
+            const { controller } = watch(100);
+            await tick(100);
+            await tick(10_000);
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(controller.signal.aborted).toBe(true);
+            expect(controller.signal.reason).toMatchObject({
+                name: "AbortError",
+            });
+        },
+    );
+
+    it("aborts when the run can no longer be read, and stops polling", async () => {
         read.mockResolvedValue(null);
         const { controller } = watch(100);
         await tick(100);
         await tick(10_000);
         expect(read).toHaveBeenCalledTimes(1);
+        expect(controller.signal.aborted).toBe(true);
+    });
+
+    it("does not abort on a failed read, and aborts when a later read finds it cancelled", async () => {
+        read.mockRejectedValueOnce(new Error("blip"));
+        read.mockResolvedValueOnce(running);
+        read.mockResolvedValue({ ...running, status: "cancelled" });
+        const { controller } = watch(100);
+        await tick(100);
+        await tick(100);
         expect(controller.signal.aborted).toBe(false);
+        await tick(100);
+        expect(controller.signal.aborted).toBe(true);
+        expect(read).toHaveBeenCalledTimes(3);
     });
 });
 
